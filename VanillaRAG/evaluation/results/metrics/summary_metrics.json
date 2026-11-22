@@ -1,0 +1,174 @@
+{
+  "overall": {
+    "total_queries": 200,
+    "successful_queries": 200,
+    "failed_queries": 0,
+    "retrieval_metrics": {
+      "mean_context_precision": 0.4051666666321556,
+      "mean_context_recall": 0.49487499999999995
+    },
+    "generation_metrics": {
+      "mean_faithfulness": 0.5831239530988275,
+      "mean_answer_relevancy": 0.7620498313523618,
+      "mean_answer_correctness": 0.4717127598666129
+    },
+    "latency_metrics": {
+      "mean_routing_latency": 15.487397100000019,
+      "mean_retrieval_latency": 14.340172602499866,
+      "mean_generation_latency": 25.642409651999888,
+      "mean_total_latency": 158.27920316000018
+    }
+  },
+  "categories": [
+    {
+      "category": "Aggregation Queries",
+      "query_count": 15,
+      "context_precision": 0.0,
+      "context_recall": 0.0,
+      "faithfulness": 0.7333333333333333,
+      "answer_relevancy": 0.9272169244973838,
+      "answer_correctness": 0.11791611851725557,
+      "avg_retrieval_latency": 8.933074066666693,
+      "avg_generation_latency": 34.253729119999235
+    },
+    {
+      "category": "Basic Retrieval",
+      "query_count": 25,
+      "context_precision": 0.9433333332499777,
+      "context_recall": 1.0,
+      "faithfulness": 0.8,
+      "answer_relevancy": 0.9602976604194754,
+      "answer_correctness": 0.8873513727977289,
+      "avg_retrieval_latency": 12.118804511998752,
+      "avg_generation_latency": 23.09374300799958
+    },
+    {
+      "category": "Comparison Queries",
+      "query_count": 10,
+      "context_precision": 0.0,
+      "context_recall": 0.3,
+      "faithfulness": 0.85,
+      "answer_relevancy": 0.8327990297280653,
+      "answer_correctness": 0.5446994335913523,
+      "avg_retrieval_latency": 21.232509409999853,
+      "avg_generation_latency": 22.747746120000592
+    },
+    {
+      "category": "Edge Cases / Unanswerable Queries",
+      "query_count": 35,
+      "context_precision": 0.0,
+      "context_recall": 0.02857142857142857,
+      "faithfulness": 0.12380952380952383,
+      "answer_relevancy": 0.3912924884883981,
+      "answer_correctness": 0.15551045742480504,
+      "avg_retrieval_latency": 19.590638025714362,
+      "avg_generation_latency": 19.97981833428582
+    },
+    {
+      "category": "Failure Diagnosis",
+      "query_count": 15,
+      "context_precision": 0.6722222221752777,
+      "context_recall": 0.9333333333333333,
+      "faithfulness": 0.9333333333333333,
+      "answer_relevancy": 0.9689787663231968,
+      "answer_correctness": 0.8492971531988912,
+      "avg_retrieval_latency": 10.259357600000051,
+      "avg_generation_latency": 26.655304113333354
+    },
+    {
+      "category": "Keyword / Exact Match",
+      "query_count": 15,
+      "context_precision": 0.9499999999202778,
+      "context_recall": 0.9333333333333333,
+      "faithfulness": 0.7666666666666667,
+      "answer_relevancy": 0.9601779806113432,
+      "answer_correctness": 0.7351011116229577,
+      "avg_retrieval_latency": 14.596073980000316,
+      "avg_generation_latency": 26.217318573332886
+    },
+    {
+      "category": "Metadata Filtering",
+      "query_count": 20,
+      "context_precision": 0.14166666665458333,
+      "context_recall": 0.35,
+      "faithfulness": 0.6052631578947368,
+      "answer_relevancy": 0.9129535735555772,
+      "answer_correctness": 0.5163862428084516,
+      "avg_retrieval_latency": 14.252757754999767,
+      "avg_generation_latency": 26.37019202999945
+    },
+    {
+      "category": "Multi-hop Queries",
+      "query_count": 25,
+      "context_precision": 0.5333333332873333,
+      "context_recall": 0.54,
+      "faithfulness": 0.44,
+      "answer_relevancy": 0.6590526677970472,
+      "answer_correctness": 0.3075456617018328,
+      "avg_retrieval_latency": 20.526297828000388,
+      "avg_generation_latency": 23.690023983999563
+    },
+    {
+      "category": "OCR / UI Queries",
+      "query_count": 10,
+      "context_precision": 0.7499999999316667,
+      "context_recall": 0.76,
+      "faithfulness": 0.64,
+      "answer_relevancy": 0.8595672687331058,
+      "answer_correctness": 0.6763007445140817,
+      "avg_retrieval_latency": 9.203462659999877,
+      "avg_generation_latency": 25.725237570000083
+    },
+    {
+      "category": "Semantic Queries",
+      "query_count": 20,
+      "context_precision": 0.2224999999795,
+      "context_recall": 0.39375,
+      "faithfulness": 0.6154166666666666,
+      "answer_relevancy": 0.6954548097881854,
+      "answer_correctness": 0.2773826407467027,
+      "avg_retrieval_latency": 8.721790834999592,
+      "avg_generation_latency": 36.16609368500085
+    },
+    {
+      "category": "Temporal Queries",
+      "query_count": 10,
+      "context_precision": 0.49999999995666666,
+      "context_recall": 0.6,
+      "faithfulness": 0.55,
+      "answer_relevancy": 0.6293535244999535,
+      "answer_correctness": 0.5407164898721365,
+      "avg_retrieval_latency": 9.555635390000134,
+      "avg_generation_latency": 21.724328560000004
+    }
+  ],
+  "strategies": [
+    {
+      "strategy": "dense",
+      "query_count": 47,
+      "retrieval_success_rate": 1.0,
+      "context_precision": 0.2560283687781442,
+      "context_recall": 0.27606382978723404,
+      "answer_correctness": 0.36610073828796114,
+      "avg_retrieval_latency": 11.302379114893416
+    },
+    {
+      "strategy": "hybrid",
+      "query_count": 10,
+      "retrieval_success_rate": 1.0,
+      "context_precision": 0.5833333332816666,
+      "context_recall": 0.5,
+      "answer_correctness": 0.25917009240915034,
+      "avg_retrieval_latency": 21.882990810000045
+    },
+    {
+      "strategy": "keyword",
+      "query_count": 143,
+      "retrieval_success_rate": 1.0,
+      "context_precision": 0.441724941685606,
+      "context_recall": 0.5664335664335665,
+      "answer_correctness": 0.5212875269209574,
+      "avg_retrieval_latency": 14.81113841958029
+    }
+  ]
+}
