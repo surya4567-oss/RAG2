@@ -1,136 +1,98 @@
-# Vanilla RAG Ingestion Pipeline with Metadata Awareness and QA Traceability
+# Hybrid RAG: AI-Powered Test Execution Insights
 
-A modular, production-ready Vanilla RAG ingestion and indexing pipeline built with LangChain, local BGE embeddings (`BAAI/bge-base-en-v1.5`), and persistent local Qdrant.
+A production-grade **Hybrid RAG System** combining **Vanilla RAG** (vector embeddings & lexical retrieval via Qdrant) with **Graph RAG** (relational knowledge graph traversal via Neo4j) and a **Confidence-Gated Hybrid Planner** running on a **Kaggle / Remote LLM** via **LangChain**.
 
-## Architecture and Workflow
+---
 
-The pipeline executes a deterministic 15-step ingestion workflow:
+## Architecture Overview
 
-```text
-1. Discover source files (CSVs, SRS PDF, 10 Failure Logs, 10 Screenshot JSONs)
-2. Validate files and schemas
-3. Load and extract records
-4. Clean and normalize (whitespace, encoding safety, type casting)
-5. Validate data quality and cross-dataset referential integrity
-6. Form logical documents before chunking (readable markdown with visible IDs)
-7. Enrich metadata (standardized schema + source-specific fields + provenance)
-8. Apply source-aware chunking (preserving headers, stack traces, and IDs)
-9. Generate stable document and chunk IDs (UUID v5 / deterministic hashes)
-10. Detect duplicates (exact duplicate skipping while preserving distinct occurrences)
-11. Generate local BGE embeddings (BAAI/bge-base-en-v1.5, 768-dim, no OpenAI APIs)
-12. Validate Qdrant configuration (768-dim Cosine vector verification)
-13. Upsert chunks into Qdrant (batch upserts with payload indexes)
-14. Verify indexing and retrieval (automated smoke-test query)
-15. Generate ingestion and validation reports (JSON + Markdown summaries)
+```mermaid
+flowchart TD
+    UQ(["(1) User Query<br/><i>'Which feature is most unstable in SmartThings project?'</i>"]) --> VR["(2) Vanilla RAG<br/>(Vector DB / Qdrant)"]
+    VR --> VS["(3) Vector Retrieval Scores<br/>[Score: 0.36, 0.40, ...]"]
+    VS --> HP{"Hybrid RAG Planner<br/>Threshold Matched?<br/><i>(Score ≥ 0.65)</i>"}
+
+    HP -- "No (Low confidence / Multi-hop)" --> GR["(4) Escalation to Graph RAG<br/>(Neo4j Knowledge Graph Traversal)"]
+    GR --> GS["Graph Retrieval Scores<br/>[Score: 0.92, 0.95]"]
+    GS --> HP
+
+    HP -- "Yes (Threshold Matched)" --> AG["(5) Augment<br/>Prompt + Top 'n' Evidence Chunks"]
+    AG --> LLM["Generate<br/>(Kaggle LLM: Qwen2.5 / Qwen3 / Mistral)"]
+    LLM --> RES(["Final Grounded Answer"])
 ```
 
-## Dataset Modalities Handled
+1. **Vanilla RAG (Fast Path)**: Evaluates semantic similarity over test cases, defects, failure logs, and screenshot OCR. If confidence score $\ge \tau$ (default $\tau = 0.65$), Vanilla RAG answers directly.
+2. **Graph RAG (Deep Path)**: If similarity is low or the query requires multi-hop relational aggregations (e.g. *"most unstable feature"*), the Hybrid Planner escalates to Graph RAG to traverse:
+   $$\text{(:TestCase)} \xrightarrow{\text{HAS\_DEFECT}} \text{(:Defect)} \xleftarrow{\text{FOUND\_DEFECT}} \text{(:Execution)}$$
+3. **Kaggle LLM via LangChain**: An evidence-grounded LCEL pipeline synthesizes the final response with full attribution.
 
-1. **Test Cases (`data/testcases.csv`)**: Row-level logical documents preserving preconditions, test steps, expected/actual results, module, requirement ID, and acceptance criteria.
-2. **Test Executions (`data/test_execution.csv`)**: Row-level logical documents preserving execution ID, test case ID, environment, browser, operating system, status, and execution notes.
-3. **Defects (`data/defects_rows.csv`)**: Row-level logical documents preserving defect ID, linked test case, linked execution, title, description, root cause analysis, severity, priority, and reproduction steps.
-4. **SRS PDF (`data/SRS.pdf`)**: Page and section-level logical documents preserving section titles, section numbers, requirement IDs (e.g. `FR-COM-xxx`), and approval status.
-5. **Failure Logs (`data/failure_logs/*.txt`)**: 10 log files parsed into structured blocks delimited by `====...====`, extracting Python tracebacks, database errors, HTTP status codes, server logs, resolution hints, line ranges, and linked QA identifiers.
-6. **Screenshot OCR Evidence (`data/screenshots/*.json`)**: 10 JSON files parsed into rich UI state documents with screen names, buttons, labels, menus, tables, field values, error/warning messages, and timestamps.
+---
 
-## Project Structure
+## Clean Project Structure
 
 ```text
-VanillaRAG/
-├── data/
-│   ├── SRS.pdf
-│   ├── defects_rows.csv
-│   ├── test_execution.csv
-│   ├── testcases.csv
-│   ├── failure_logs/           # 10 log files
-│   ├── screenshots/            # 10 JSON files
-│   ├── processed/              # Manifest and staging
-│   ├── quarantine/             # Invalid records quarantine
-│   └── qdrant_db/              # Persistent local Qdrant database
-├── src/
-│   └── ingestion/
-│       ├── __init__.py
-│       ├── config.py           # Configuration and environment loader
-│       ├── logging_config.py   # Structured logging
-│       ├── discovery.py        # Dataset discovery & source inventory
-│       ├── loaders.py          # Unified data loaders
-│       ├── extractors.py       # Format-aware extractors (CSV, PDF, logs, OCR)
-│       ├── cleaners.py         # Conservative cleaning & quarantine manager
-│       ├── validators.py       # Cross-file referential integrity validator
-│       ├── metadata_schema.py  # Standardized Pydantic schemas & sanitizer
-│       ├── document_builder.py # Logical Document formation
-│       ├── metadata_enricher.py# Metadata enrichment & stable ID generator
-│       ├── chunker.py          # Source-aware chunker
-│       ├── deduplicator.py     # Deduplication & stable chunk ID resolver
-│       ├── embeddings.py       # Local BGE embeddings (CPU/CUDA)
-│       ├── vector_store.py     # Qdrant connection & collection verification
-│       ├── indexer.py          # Batch upsert, manifest tracking & smoke test
-│       ├── pipeline.py         # Full 15-step pipeline orchestrator
-│       └── reporting.py        # JSON & Markdown report generation
-├── scripts/
-│   ├── run_ingestion.py        # CLI pipeline runner
-│   ├── inspect_documents.py    # Document preview & metadata inspector
-│   ├── inspect_collection.py   # Qdrant status & vector query inspector
-│   └── reset_collection.py     # Safe collection reset CLI (--confirm)
-├── tests/                      # Full test suite with pytest
-├── reports/                    # Execution reports
-├── requirements.txt
-├── .env.example
-├── .gitignore
-└── README.md
+Hybrid RAG/
+├── VanillaRAG/                  # Vanilla RAG Pipeline (Qdrant, BGE embeddings, reranker)
+│   ├── data/                    # Datasets (testcases, defects, SRS, failure logs, screenshots)
+│   ├── evaluation/              # RAGAS metrics & benchmarking pipeline
+│   ├── scripts/                 # Operations & retrieval CLI
+│   ├── src/                     # Ingestion & retrieval source code
+│   ├── tests/                   # Unit & integration test suites
+│   ├── .env.example
+│   ├── requirements.txt
+│   └── README.md
+│
+├── GraphRAG/                    # Graph RAG Pipeline (Neo4j, Cypher, Entity Traversal)
+│   ├── dataset/                 # Structured CSVs and unstructured logs / OCR
+│   ├── embedding/               # Semantic vector embeddings & text builders
+│   ├── graph/                   # Neo4j schema, retrievers, context assembler
+│   ├── scripts/                 # Graph verification & audit scripts
+│   ├── tests/                   # Graph retrieval tests
+│   ├── .env.example
+│   └── requirements.txt
+│
+├── hybrid_rag/                  # Unified Hybrid Planner Package
+│   ├── __init__.py
+│   ├── config.py                # Central threshold gate & model settings
+│   ├── adapters.py              # Normalized adapters for VanillaRAG and GraphRAG
+│   ├── planner.py               # Hierarchical confidence-gated decision engine
+│   ├── kaggle_llm.py            # LangChain ChatOpenAI client for Kaggle ngrok tunnel
+│   ├── prompt.py                # Evidence-grounded ChatPromptTemplate
+│   └── workflow.py              # End-to-end LCEL pipeline
+│
+├── query_hybrid.py              # Unified CLI entrypoint
+├── HYBRID_PLANNER_RESULT.md     # Architectural report & live execution traces
+├── requirements.txt             # Top-level dependencies
+├── .env.example                 # Master environment configuration template
+├── .env                         # Master environment configuration (git-ignored)
+└── .gitignore                   # Unified repository exclusion rules
 ```
+
+---
 
 ## Quick Start
 
-### 1. Installation
-
-```bash
-pip install -r requirements.txt
+### 1. Configuration
+Copy `.env.example` to `.env` and configure your Kaggle ngrok tunnel URL:
+```ini
+KAGGLE_LLM_BASE_URL=https://your-ngrok-tunnel.ngrok-free.dev/v1
+CONFIDENCE_THRESHOLD=0.65
+TOP_N_EVIDENCE=5
 ```
 
-### 2. Run Tests
-
+### 2. Run Queries
 ```bash
-pytest tests/ -v
+# Query 1: Direct entity lookup (Vanilla RAG fast path)
+python query_hybrid.py "What is the expected result for TC-000001 with Customizable 4thgeneration support?"
+
+# Query 2: Multi-hop aggregation (Graph RAG escalation path)
+python query_hybrid.py "Which feature is most unstable in SmartThings project with highest failure defects?"
+
+# Interactive mode
+python query_hybrid.py --interactive
 ```
 
-### 3. Inspect Formed Documents (Dry Preview)
+---
 
-```bash
-python scripts/inspect_documents.py --samples-per-source 2
-```
-
-### 4. Run Ingestion Dry-Run
-
-```bash
-python scripts/run_ingestion.py --dry-run
-```
-
-### 5. Run Full Ingestion Pipeline
-
-```bash
-# Ingest with a sample limit for testing
-python scripts/run_ingestion.py --limit 100
-
-# Full ingestion across the entire dataset
-python scripts/run_ingestion.py
-```
-
-### 6. Inspect Qdrant Collection & Test Retrieval
-
-```bash
-python scripts/inspect_collection.py --query "permission error access denied"
-```
-
-### 7. Reset Collection (If needed)
-
-```bash
-python scripts/reset_collection.py --confirm
-```
-
-## Key Architectural Guarantees
-
-- **No API Keys or OpenAI Dependencies**: Embeddings are calculated locally using `BAAI/bge-base-en-v1.5` (768 dimensions, normalized Cosine).
-- **Referential Integrity Without Data Mutation**: Conflicting identifiers across screenshots, logs, defects, and test cases are flagged and tracked in `inconsistency_reasons`, preserving original source values.
-- **Persistent Local Qdrant**: Storage persists in `data/qdrant_db/` without requiring Docker, while also supporting remote Qdrant via `QDRANT_URL`.
-- **Idempotency & Re-ingestion**: Deterministic point UUIDs (derived from chunk IDs) prevent duplicate vector points when re-running unchanged data.
+## Detailed Report
+For in-depth architecture diagrams, scoring formulas, and verified execution traces, refer to [HYBRID_PLANNER_RESULT.md](HYBRID_PLANNER_RESULT.md).

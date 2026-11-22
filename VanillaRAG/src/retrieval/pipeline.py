@@ -49,7 +49,8 @@ class AdvancedRetrievalPipeline:
                 api_key=self.config.qdrant_api_key,
             )
         else:
-            self.qdrant_client = QdrantClient(path=self.config.qdrant_path)
+            q_path = getattr(self.config, "resolved_qdrant_path", self.config.qdrant_path)
+            self.qdrant_client = QdrantClient(path=q_path)
 
         self.router = router or LLMQueryRouter(self.config)
 

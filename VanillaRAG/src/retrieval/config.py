@@ -105,6 +105,18 @@ class RetrievalConfig:
         default_factory=lambda: os.getenv("QDRANT_SPARSE_COLLECTION", "qa_knowledge_sparse")
     )
 
+    @property
+    def resolved_qdrant_path(self) -> str:
+        """Resolve Qdrant database directory robustly across working directories."""
+        p = Path(self.qdrant_path)
+        if p.is_absolute() and p.exists():
+            return str(p)
+        vanilla_root = Path(__file__).resolve().parents[2]
+        candidate = vanilla_root / p
+        if candidate.exists():
+            return str(candidate)
+        return str(p)
+
     # Vector & Model Names
     dense_model_name: str = field(
         default_factory=lambda: os.getenv("EMBEDDING_MODEL", "BAAI/bge-base-en-v1.5")
