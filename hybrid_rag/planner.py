@@ -95,6 +95,13 @@ class HybridRAGPlanner:
             "found by execution",
             "linked defects",
             "cross module",
+            "linked to",
+            "connected to",
+            "linked feature",
+            "which feature",
+            "what feature",
+            "knowledge graph",
+            "graph rag",
         ]
         return any(kw in q for kw in relational_keywords)
 

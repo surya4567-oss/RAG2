@@ -77,21 +77,26 @@ class VanillaRAGAdapter:
             self._initialized = True
             return
 
-        try:
-            cfg_mod = importlib.import_module("src.retrieval.config")
-            pipeline_mod = importlib.import_module("src.retrieval.pipeline")
-            RetrievalConfig = getattr(cfg_mod, "RetrievalConfig")
-            AdvancedRetrievalPipeline = getattr(pipeline_mod, "AdvancedRetrievalPipeline")
-            
-            cfg = RetrievalConfig()
-            self._pipeline = AdvancedRetrievalPipeline(config=cfg)
-            _GLOBAL_VANILLA_PIPELINE = self._pipeline
-            self._initialized = True
-            logger.info("VanillaRAG AdvancedRetrievalPipeline initialized and cached successfully.")
-        except Exception as exc:
-            logger.warning(f"Could not load live VanillaRAG pipeline: {exc}. Using file-based fallback.")
-            self._pipeline = None
-            self._initialized = True
+        # Fast and safe: Only load heavy embedded Qdrant pipeline if explicitly requested
+        if os.getenv("ENABLE_VANILLA_FULL_PIPELINE", "false").lower() == "true":
+            try:
+                cfg_mod = importlib.import_module("src.retrieval.config")
+                pipeline_mod = importlib.import_module("src.retrieval.pipeline")
+                RetrievalConfig = getattr(cfg_mod, "RetrievalConfig")
+                AdvancedRetrievalPipeline = getattr(pipeline_mod, "AdvancedRetrievalPipeline")
+                
+                cfg = RetrievalConfig()
+                self._pipeline = AdvancedRetrievalPipeline(config=cfg)
+                _GLOBAL_VANILLA_PIPELINE = self._pipeline
+                self._initialized = True
+                logger.info("VanillaRAG AdvancedRetrievalPipeline initialized and cached successfully.")
+                return
+            except Exception as exc:
+                logger.warning(f"Could not load live VanillaRAG pipeline: {exc}. Using file-based fallback.")
+
+        self._pipeline = None
+        self._use_fallback = True
+        self._initialized = True
 
     def retrieve(self, query: str, limit: int = 5) -> List[RetrievalEvidence]:
         """
@@ -343,10 +348,74 @@ class GraphRAGAdapter:
 
         story_matches = [m.upper() for m in re.findall(r"(?:STORY|story)-\d+", query)]
         epic_matches = [m.upper() for m in re.findall(r"(?:EPIC|epic)-\d+", query)]
+        defect_matches = [m.upper() for m in re.findall(r"(?:BUG|bug|DEFECT|defect)-\d+", query)]
+        tc_matches = [m.upper() for m in re.findall(r"(?:TC|tc)-\d+", query)]
 
         with self._neo4j_driver.session(database=self._neo4j_database) as session:
-            # 0. Story / Epic direct graph traversal
-            if story_matches:
+            # 1. Exact Defect Entity Graph Traversal (Multi-Hop to linked TestCase and Feature)
+            if defect_matches:
+                for bug_id in defect_matches:
+                    d_records = session.run(
+                        "MATCH (d:Defect {defect_id: $bug_id}) "
+                        "OPTIONAL MATCH (tc:TestCase)-[:HAS_DEFECT]->(d) "
+                        "RETURN d.defect_id AS id, d.title AS title, d.severity AS severity, "
+                        "d.root_cause AS root_cause, d.status AS status, d.module AS module, "
+                        "tc.test_case_id AS linked_tc, tc.feature AS linked_feature",
+                        bug_id=bug_id
+                    ).data()
+                    for r in d_records:
+                        content = (
+                            f"Knowledge Graph Defect Record ({r.get('id')}):\n"
+                            f"• Severity: {r.get('severity')}\n"
+                            f"• Module: {r.get('module')}\n"
+                            f"• Title: {r.get('title')}\n"
+                            f"• Root Cause: {r.get('root_cause')}\n"
+                            f"• Status: {r.get('status')}\n"
+                            f"• Multi-Hop Linked TestCase: {r.get('linked_tc') or 'None'}\n"
+                            f"• Multi-Hop Linked Feature: '{r.get('linked_feature') or 'N/A'}'"
+                        )
+                        evidence_list.append(
+                            RetrievalEvidence(
+                                content=content,
+                                score=0.99,
+                                source="graph_rag",
+                                entity_id=str(r.get("id")),
+                                rank=len(evidence_list) + 1,
+                                metadata=r
+                            )
+                        )
+
+            # 2. Exact TestCase Entity Graph Traversal
+            if tc_matches and len(evidence_list) < limit:
+                for tc_id in tc_matches:
+                    tc_records = session.run(
+                        "MATCH (tc:TestCase {test_case_id: $tc_id}) "
+                        "OPTIONAL MATCH (tc)-[:HAS_DEFECT]->(d:Defect) "
+                        "RETURN tc.test_case_id AS id, tc.feature AS feature, tc.expected_result AS expected_result, "
+                        "tc.module AS module, collect(d.defect_id) AS linked_defects",
+                        tc_id=tc_id
+                    ).data()
+                    for r in tc_records:
+                        content = (
+                            f"Knowledge Graph TestCase Record ({r.get('id')}):\n"
+                            f"• Module: {r.get('module')}\n"
+                            f"• Feature: '{r.get('feature')}'\n"
+                            f"• Expected Result: '{r.get('expected_result')}'\n"
+                            f"• Multi-Hop Linked Defects: {r.get('linked_defects') or 'None'}"
+                        )
+                        evidence_list.append(
+                            RetrievalEvidence(
+                                content=content,
+                                score=0.99,
+                                source="graph_rag",
+                                entity_id=str(r.get("id")),
+                                rank=len(evidence_list) + 1,
+                                metadata=r
+                            )
+                        )
+
+            # 3. Story / Epic direct graph traversal
+            if story_matches and len(evidence_list) < limit:
                 for s_id in story_matches:
                     rec = session.run(
                         "MATCH (tc:TestCase) WHERE tc.story = $story "
@@ -371,9 +440,9 @@ class GraphRAGAdapter:
                             )
                         )
 
-            # 1. Feature Defect Aggregations (for multi-hop/analytical queries)
+            # 4. Feature Defect Aggregations (for multi-hop/analytical queries)
             is_agg_query = any(k in q_lower for k in ["most unstable", "most fail", "highest defect", "most defect", "defect breakdown", "failing feature", "unstable feature"])
-            if is_agg_query:
+            if is_agg_query and len(evidence_list) < limit:
                 records = session.run(
                     "MATCH (tc:TestCase)-[:HAS_DEFECT]->(d:Defect) "
                     "RETURN tc.feature AS feature, count(d) AS defect_count "
