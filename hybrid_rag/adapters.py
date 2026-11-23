@@ -4,6 +4,7 @@ Normalizes heterogeneous retrieval outputs into unified RetrievalEvidence object
 """
 
 import sys
+import os
 import re
 import logging
 import importlib
@@ -193,31 +194,50 @@ class GraphRAGAdapter:
 
     def __init__(self):
         self._neo4j_available = False
+        self._neo4j_driver = None
+        self._neo4j_database = os.getenv("NEO4J_DATABASE", "neo4j")
         self._retriever = None
         self._assembler = None
 
     async def initialize(self):
+        # 1. Connect direct Neo4j Bolt Driver for live Cypher queries
         try:
-            retriever_mod = importlib.import_module("graph.hybrid_retriever")
-            assembler_mod = importlib.import_module("graph.context_assembler")
-            HybridRetriever = getattr(retriever_mod, "HybridRetriever")
-            ContextAssembler = getattr(assembler_mod, "ContextAssembler")
-
-            self._retriever = HybridRetriever()
-            self._assembler = ContextAssembler()
-            await self._retriever.initialize()
+            from neo4j import GraphDatabase
+            uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")
+            user = os.getenv("NEO4J_USER", "neo4j")
+            pwd = os.getenv("NEO4J_PASSWORD", "")
+            self._neo4j_database = os.getenv("NEO4J_DATABASE", "neo4j")
+            driver = GraphDatabase.driver(uri, auth=(user, pwd))
+            with driver.session(database=self._neo4j_database) as s:
+                s.run("RETURN 1").single()
+            self._neo4j_driver = driver
             self._neo4j_available = True
-            logger.info("GraphRAG Neo4j HybridRetriever successfully connected.")
+            logger.info("GraphRAG live Neo4j driver connected successfully.")
         except Exception as exc:
-            logger.info(f"Neo4j not active ({exc}). Initializing high-fidelity Graph Dataset Engine.")
-            self._neo4j_available = False
+            logger.info(f"Direct Neo4j connection not active ({exc}).")
+
+        # 2. Optionally load full GraphRAG pipeline modules if enabled
+        if os.getenv("ENABLE_GRAPHRAG_FULL_PIPELINE", "false").lower() == "true":
+            try:
+                retriever_mod = importlib.import_module("graph.hybrid_retriever")
+                assembler_mod = importlib.import_module("graph.context_assembler")
+                HybridRetriever = getattr(retriever_mod, "HybridRetriever")
+                ContextAssembler = getattr(assembler_mod, "ContextAssembler")
+
+                self._retriever = HybridRetriever()
+                self._assembler = ContextAssembler()
+                await self._retriever.initialize()
+                logger.info("GraphRAG Neo4j HybridRetriever successfully initialized.")
+            except Exception as exc:
+                logger.info(f"GraphRAG full pipeline modules skipped ({exc}).")
 
     async def retrieve(self, query: str, limit: int = 5) -> List[RetrievalEvidence]:
         """
         Executes Graph RAG multi-hop retrieval.
         Returns high-confidence relational evidence (scores 0.70 - 0.95).
         """
-        if self._neo4j_available and self._retriever is not None:
+        # Method A: Try full GraphRAG HybridRetriever if available
+        if self._retriever is not None:
             try:
                 res = await self._retriever.retrieve(query)
                 context = self._assembler.assemble(res)
@@ -225,9 +245,97 @@ class GraphRAGAdapter:
                 if evidence:
                     return evidence
             except Exception as e:
-                logger.warning(f"Live GraphRAG retrieval failed: {e}. Using Graph Dataset Engine.")
+                logger.warning(f"Live GraphRAG retriever call failed: {e}. Falling back to Cypher engine.")
 
+        # Method B: Direct Live Neo4j Cypher Traversal
+        if self._neo4j_available and self._neo4j_driver is not None:
+            try:
+                live_evidence = self._live_neo4j_retrieve(query, limit)
+                if live_evidence:
+                    return live_evidence
+            except Exception as e:
+                logger.warning(f"Live Neo4j Cypher traversal failed: {e}. Falling back to Dataset Engine.")
+
+        # Method C: High-fidelity Dataset Engine fallback
         return self._graph_dataset_engine_retrieve(query, limit)
+
+    def _live_neo4j_retrieve(self, query: str, limit: int = 5) -> List[RetrievalEvidence]:
+        """Executes live Cypher multi-hop graph queries against the active Neo4j database."""
+        evidence_list = []
+        q_lower = query.lower()
+        keywords = [w for w in re.findall(r"\w+", q_lower) if len(w) > 3 and w not in {"which", "what", "where", "with", "most", "about", "have", "from", "that"}]
+
+        with self._neo4j_driver.session(database=self._neo4j_database) as session:
+            # 1. Feature Defect Aggregations (for multi-hop/analytical queries)
+            if any(k in q_lower for k in ["most", "defect", "fail", "breakdown", "unstable", "feature", "highest"]):
+                records = session.run(
+                    "MATCH (tc:TestCase)-[:HAS_DEFECT]->(d:Defect) "
+                    "RETURN tc.feature AS feature, count(d) AS defect_count "
+                    "ORDER BY defect_count DESC LIMIT $limit",
+                    limit=limit
+                ).data()
+                for i, r in enumerate(records):
+                    evidence_list.append(
+                        RetrievalEvidence(
+                            content=f"Feature Analysis: '{r.get('feature')}' is linked to {r.get('defect_count')} reported defects in the Knowledge Graph.",
+                            score=round(0.95 - (i * 0.02), 2),
+                            source="graph_rag",
+                            entity_id=f"GRAPH-AGG-{i+1}",
+                            rank=len(evidence_list) + 1,
+                            metadata={"feature": r.get("feature"), "defect_count": r.get("defect_count")}
+                        )
+                    )
+
+            # 2. Defect pattern match
+            if keywords and len(evidence_list) < limit:
+                needed = limit - len(evidence_list)
+                d_records = session.run(
+                    "MATCH (d:Defect) "
+                    "WHERE any(kw IN $keywords WHERE toLower(d.title) CONTAINS kw OR toLower(coalesce(d.root_cause, '')) CONTAINS kw) "
+                    "OPTIONAL MATCH (tc:TestCase)-[:HAS_DEFECT]->(d) "
+                    "RETURN d.defect_id AS id, d.title AS title, d.severity AS severity, d.root_cause AS root_cause, tc.test_case_id AS test_case_id, tc.feature AS feature "
+                    "LIMIT $limit",
+                    keywords=keywords,
+                    limit=needed
+                ).data()
+                for i, r in enumerate(d_records):
+                    content = f"Defect {r.get('id')} [{r.get('severity')}]: {r.get('title')} | Root Cause: {r.get('root_cause')} | Linked Feature: {r.get('feature') or 'N/A'}"
+                    evidence_list.append(
+                        RetrievalEvidence(
+                            content=content,
+                            score=round(0.90 - (i * 0.02), 2),
+                            source="graph_rag",
+                            entity_id=str(r.get("id")),
+                            rank=len(evidence_list) + 1,
+                            metadata=r
+                        )
+                    )
+
+            # 3. TestCase pattern match
+            if keywords and len(evidence_list) < limit:
+                needed = limit - len(evidence_list)
+                tc_records = session.run(
+                    "MATCH (tc:TestCase) "
+                    "WHERE any(kw IN $keywords WHERE toLower(tc.feature) CONTAINS kw OR toLower(coalesce(tc.expected_result, '')) CONTAINS kw) "
+                    "RETURN tc.test_case_id AS id, tc.feature AS feature, tc.expected_result AS expected_result "
+                    "LIMIT $limit",
+                    keywords=keywords,
+                    limit=needed
+                ).data()
+                for i, r in enumerate(tc_records):
+                    content = f"TestCase {r.get('id')}: Feature '{r.get('feature')}' | Expected: {r.get('expected_result')}"
+                    evidence_list.append(
+                        RetrievalEvidence(
+                            content=content,
+                            score=round(0.85 - (i * 0.02), 2),
+                            source="graph_rag",
+                            entity_id=str(r.get("id")),
+                            rank=len(evidence_list) + 1,
+                            metadata=r
+                        )
+                    )
+
+        return evidence_list
 
     def _parse_graph_context(self, context: Dict[str, Any], limit: int) -> List[RetrievalEvidence]:
         evidence = []

@@ -15,6 +15,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import BaseMessage, AIMessage
+from langchain_core.outputs import ChatResult, ChatGeneration
 from langchain_openai import ChatOpenAI
 
 from hybrid_rag.config import (
@@ -57,7 +58,16 @@ class FallbackOfflineLLM(BaseChatModel):
         else:
             summary += "Retrieved candidate facts match the user's criteria."
 
-        return AIMessage(content=summary)
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=summary))])
+
+    async def _agenerate(
+        self,
+        messages: List[BaseMessage],
+        stop: Optional[List[str]] = None,
+        run_manager: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        return self._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
     @property
     def _llm_type(self) -> str:
