@@ -133,6 +133,11 @@ class VanillaRAGAdapter:
         query_terms = set(re.findall(r"\w+", query.lower()))
         results = []
 
+        tc_matches = [m.upper() for m in re.findall(r"(?:TC|tc)-\d+", query)]
+        defect_matches = [m.upper() for m in re.findall(r"(?:BUG|bug|DEFECT|defect)-\d+", query)]
+        story_matches = [m.upper() for m in re.findall(r"(?:STORY|story)-\d+", query)]
+        epic_matches = [m.upper() for m in re.findall(r"(?:EPIC|epic)-\d+", query)]
+
         # Try scanning test cases CSV
         tc_csv = VANILLA_DIR / "data" / "testcases.csv"
         if not tc_csv.exists():
@@ -140,25 +145,63 @@ class VanillaRAGAdapter:
 
         if tc_csv.exists():
             try:
-                df = pd.read_csv(tc_csv, nrows=100)
+                df = pd.read_csv(tc_csv) if (tc_matches or story_matches or epic_matches) else pd.read_csv(tc_csv, nrows=150)
+                
+                # Direct Story lookup
+                if story_matches and "story" in df.columns:
+                    story_rows = df[df["story"].astype(str).str.upper().isin(story_matches)]
+                    if not story_rows.empty:
+                        for s_id in story_matches:
+                            s_df = story_rows[story_rows["story"].astype(str).str.upper() == s_id]
+                            modules = s_df["module"].dropna().unique().tolist()
+                            tcs = s_df["test_case_id"].dropna().tolist()[:5]
+                            content = (
+                                f"Story {s_id} Details: Associated with modules: {', '.join(modules)}. "
+                                f"Linked Test Cases: {', '.join(tcs)}. "
+                                f"Total test cases under this story: {len(s_df)}."
+                            )
+                            results.append(
+                                RetrievalEvidence(
+                                    content=content,
+                                    score=0.96,
+                                    source="vanilla_rag",
+                                    entity_id=s_id,
+                                    rank=1,
+                                    metadata={"modules": modules, "story": s_id}
+                                )
+                            )
+
                 for i, row in df.iterrows():
-                    text = f"TestCase {row.get('test_case_id')}: {row.get('feature')} - {row.get('expected_result')}"
-                    row_terms = set(re.findall(r"\w+", text.lower()))
-                    overlap = len(query_terms.intersection(row_terms))
-                    # Strong direct overlap yields high confidence [0.70 - 0.90]
-                    # Low or diffuse overlap yields low confidence [0.20 - 0.50]
-                    score = min(0.92, 0.20 + (overlap * 0.13))
-                    if overlap > 0:
+                    tc_id = str(row.get("test_case_id", "")).upper()
+                    text = f"TestCase {tc_id} [Module: {row.get('module')}, Story: {row.get('story')}]: Feature '{row.get('feature')}' - Expected Result: {row.get('expected_result')}"
+                    
+                    if tc_matches and tc_id in tc_matches:
+                        # Exact ID match gets peak confidence
                         results.append(
                             RetrievalEvidence(
                                 content=text,
-                                score=round(score, 2),
+                                score=0.95,
                                 source="vanilla_rag",
-                                entity_id=str(row.get("test_case_id")),
-                                rank=len(results) + 1,
-                                metadata={"feature": str(row.get("feature", ""))},
+                                entity_id=tc_id,
+                                rank=1,
+                                metadata={"feature": str(row.get("feature", "")), "expected_result": str(row.get("expected_result", ""))},
                             )
                         )
+                    else:
+                        row_terms = set(re.findall(r"\w+", text.lower()))
+                        overlap = len(query_terms.intersection(row_terms))
+                        score = min(0.92, 0.20 + (overlap * 0.13))
+                        if overlap >= 3:
+                            results.append(
+                                RetrievalEvidence(
+                                    content=text,
+                                    score=round(score, 2),
+                                    source="vanilla_rag",
+                                    entity_id=tc_id,
+                                    rank=len(results) + 1,
+                                    metadata={"feature": str(row.get("feature", ""))},
+                                )
+                            )
             except Exception:
                 pass
 
@@ -169,23 +212,37 @@ class VanillaRAGAdapter:
 
         if defects_csv.exists():
             try:
-                df_d = pd.read_csv(defects_csv, nrows=100)
+                df_d = pd.read_csv(defects_csv) if defect_matches else pd.read_csv(defects_csv, nrows=150)
                 for i, row in df_d.iterrows():
-                    text = f"Defect {row.get('defect_id')}: {row.get('title')} | Root Cause: {row.get('root_cause')}"
-                    row_terms = set(re.findall(r"\w+", text.lower()))
-                    overlap = len(query_terms.intersection(row_terms))
-                    score = min(0.92, 0.22 + (overlap * 0.13))
-                    if overlap > 0:
+                    d_id = str(row.get("defect_id", "")).upper()
+                    text = f"Defect {d_id} [{row.get('severity')}]: {row.get('title')} | Root Cause: {row.get('root_cause')}"
+                    
+                    if defect_matches and d_id in defect_matches:
                         results.append(
                             RetrievalEvidence(
                                 content=text,
-                                score=round(score, 2),
+                                score=0.95,
                                 source="vanilla_rag",
-                                entity_id=str(row.get("defect_id")),
-                                rank=len(results) + 1,
-                                metadata={"severity": str(row.get("severity", ""))},
+                                entity_id=d_id,
+                                rank=1,
+                                metadata={"severity": str(row.get("severity", "")), "title": str(row.get("title", ""))},
                             )
                         )
+                    else:
+                        row_terms = set(re.findall(r"\w+", text.lower()))
+                        overlap = len(query_terms.intersection(row_terms))
+                        score = min(0.92, 0.22 + (overlap * 0.13))
+                        if overlap >= 3:
+                            results.append(
+                                RetrievalEvidence(
+                                    content=text,
+                                    score=round(score, 2),
+                                    source="vanilla_rag",
+                                    entity_id=d_id,
+                                    rank=len(results) + 1,
+                                    metadata={"severity": str(row.get("severity", ""))},
+                                )
+                            )
             except Exception:
                 pass
 
@@ -284,9 +341,39 @@ class GraphRAGAdapter:
         q_lower = query.lower()
         keywords = [w for w in re.findall(r"\w+", q_lower) if len(w) > 3 and w not in {"which", "what", "where", "with", "most", "about", "have", "from", "that"}]
 
+        story_matches = [m.upper() for m in re.findall(r"(?:STORY|story)-\d+", query)]
+        epic_matches = [m.upper() for m in re.findall(r"(?:EPIC|epic)-\d+", query)]
+
         with self._neo4j_driver.session(database=self._neo4j_database) as session:
+            # 0. Story / Epic direct graph traversal
+            if story_matches:
+                for s_id in story_matches:
+                    rec = session.run(
+                        "MATCH (tc:TestCase) WHERE tc.story = $story "
+                        "RETURN tc.story AS story, collect(DISTINCT tc.module) AS modules, count(tc) AS count, collect(tc.test_case_id)[..5] AS sample_tcs",
+                        story=s_id
+                    ).single()
+                    if rec and rec.get("story"):
+                        modules = rec.get("modules") or []
+                        content = (
+                            f"Knowledge Graph Story Record ({s_id}): Linked across modules: {', '.join(modules)}. "
+                            f"Total TestCases in Graph: {rec.get('count')}. "
+                            f"Sample TestCases: {', '.join(rec.get('sample_tcs') or [])}."
+                        )
+                        evidence_list.append(
+                            RetrievalEvidence(
+                                content=content,
+                                score=0.98,
+                                source="graph_rag",
+                                entity_id=s_id,
+                                rank=len(evidence_list) + 1,
+                                metadata=dict(rec)
+                            )
+                        )
+
             # 1. Feature Defect Aggregations (for multi-hop/analytical queries)
-            if any(k in q_lower for k in ["most", "defect", "fail", "breakdown", "unstable", "feature", "highest"]):
+            is_agg_query = any(k in q_lower for k in ["most unstable", "most fail", "highest defect", "most defect", "defect breakdown", "failing feature", "unstable feature"])
+            if is_agg_query:
                 records = session.run(
                     "MATCH (tc:TestCase)-[:HAS_DEFECT]->(d:Defect) "
                     "RETURN tc.feature AS feature, count(d) AS defect_count "
