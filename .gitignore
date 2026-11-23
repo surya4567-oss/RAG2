@@ -27,6 +27,8 @@ data/processed/
 data/quarantine/
 data/qdrant_db/
 data/data1/
+GraphRAG/dumps/
+*.dump
 reports/
 
 # Evaluation run checkpoints and per-query logs
