@@ -12,6 +12,17 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 VANILLA_DIR = ROOT_DIR / "VanillaRAG"
 GRAPHRAG_DIR = ROOT_DIR / "GraphRAG"
 
+# Route HuggingFace, PyTorch, and Transformers cache to pre-downloaded cache in VanillaRAG/.cache
+CACHE_DIR = VANILLA_DIR / ".cache" / "huggingface"
+if not CACHE_DIR.exists():
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+os.environ["HF_HOME"] = str(CACHE_DIR)
+os.environ["HF_HUB_CACHE"] = str(CACHE_DIR)
+os.environ["TRANSFORMERS_CACHE"] = str(CACHE_DIR)
+os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(CACHE_DIR)
+os.environ["TORCH_HOME"] = str(VANILLA_DIR / ".cache" / "torch")
+
 # Load environment files (root .env first, then VanillaRAG .env)
 load_dotenv(ROOT_DIR / ".env")
 load_dotenv(VANILLA_DIR / ".env")

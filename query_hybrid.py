@@ -34,14 +34,21 @@ def format_header(title: str, width: int = 80):
     print("=" * width)
 
 
-async def execute_query(query: str, show_json: bool = False):
+_GLOBAL_WORKFLOW = None
+
+async def execute_query(query: str, show_json: bool = False, workflow: HybridRAGWorkflow = None):
+    global _GLOBAL_WORKFLOW
     format_header(f"HYBRID RAG PIPELINE: {query}")
     print(f"• LLM Model:           {KAGGLE_LLM_MODEL}")
     print(f"• Endpoint:            {KAGGLE_LLM_BASE_URL}")
     print(f"• Threshold (Tau):     {CONFIDENCE_THRESHOLD}")
     print("-" * 80)
 
-    workflow = HybridRAGWorkflow()
+    if workflow is None:
+        if _GLOBAL_WORKFLOW is None:
+            _GLOBAL_WORKFLOW = HybridRAGWorkflow()
+        workflow = _GLOBAL_WORKFLOW
+
     result = await workflow.run(query)
 
     trace = result["trace"]
@@ -80,11 +87,17 @@ def main():
     parser = argparse.ArgumentParser(description="Query the Hybrid RAG System (Vanilla RAG + Graph RAG + Kaggle LLM)")
     parser.add_argument("query", nargs="?", type=str, help="Question or query string")
     parser.add_argument("--json", action="store_true", help="Print full JSON output")
-    parser.add_argument("--interactive", action="store_true", help="Run interactive query prompt")
+    parser.add_argument("-i", "--interactive", action="store_true", help="Run interactive query prompt")
     args = parser.parse_args()
 
     if args.interactive:
         print("Interactive Hybrid RAG CLI. Type 'exit' or 'quit' to quit.\n")
+        print("Warming up model cache and Knowledge Graph driver...")
+        workflow = HybridRAGWorkflow()
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(workflow.initialize())
+        print("✓ Models and drivers cached in memory. Ready for instant queries!\n")
         while True:
             try:
                 q = input("Query > ").strip()
@@ -92,7 +105,7 @@ def main():
                     continue
                 if q.lower() in ("exit", "quit"):
                     break
-                asyncio.run(execute_query(q, show_json=args.json))
+                loop.run_until_complete(execute_query(q, show_json=args.json, workflow=workflow))
                 print("\n")
             except (KeyboardInterrupt, EOFError):
                 break

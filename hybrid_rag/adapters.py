@@ -26,6 +26,10 @@ from hybrid_rag.config import (
 
 logger = logging.getLogger("hybrid_rag.adapters")
 
+# Global in-memory model & driver singletons for fast subsequent loading
+_GLOBAL_VANILLA_PIPELINE = None
+_GLOBAL_NEO4J_DRIVER = None
+
 # Ensure sub-packages are importable
 if str(VANILLA_DIR) not in sys.path:
     sys.path.insert(0, str(VANILLA_DIR))
@@ -65,8 +69,14 @@ class VanillaRAGAdapter:
         self._use_fallback = False
 
     def initialize(self):
+        global _GLOBAL_VANILLA_PIPELINE
         if self._initialized:
             return
+        if _GLOBAL_VANILLA_PIPELINE is not None:
+            self._pipeline = _GLOBAL_VANILLA_PIPELINE
+            self._initialized = True
+            return
+
         try:
             cfg_mod = importlib.import_module("src.retrieval.config")
             pipeline_mod = importlib.import_module("src.retrieval.pipeline")
@@ -75,8 +85,9 @@ class VanillaRAGAdapter:
             
             cfg = RetrievalConfig()
             self._pipeline = AdvancedRetrievalPipeline(config=cfg)
+            _GLOBAL_VANILLA_PIPELINE = self._pipeline
             self._initialized = True
-            logger.info("VanillaRAG AdvancedRetrievalPipeline initialized successfully.")
+            logger.info("VanillaRAG AdvancedRetrievalPipeline initialized and cached successfully.")
         except Exception as exc:
             logger.warning(f"Could not load live VanillaRAG pipeline: {exc}. Using file-based fallback.")
             self._pipeline = None
@@ -200,7 +211,14 @@ class GraphRAGAdapter:
         self._assembler = None
 
     async def initialize(self):
-        # 1. Connect direct Neo4j Bolt Driver for live Cypher queries
+        global _GLOBAL_NEO4J_DRIVER
+        # 1. Reuse existing driver singleton if already connected
+        if _GLOBAL_NEO4J_DRIVER is not None:
+            self._neo4j_driver = _GLOBAL_NEO4J_DRIVER
+            self._neo4j_available = True
+            return
+
+        # Connect direct Neo4j Bolt Driver for live Cypher queries
         try:
             from neo4j import GraphDatabase
             uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")
@@ -211,8 +229,9 @@ class GraphRAGAdapter:
             with driver.session(database=self._neo4j_database) as s:
                 s.run("RETURN 1").single()
             self._neo4j_driver = driver
+            _GLOBAL_NEO4J_DRIVER = driver
             self._neo4j_available = True
-            logger.info("GraphRAG live Neo4j driver connected successfully.")
+            logger.info("GraphRAG live Neo4j driver connected and cached successfully.")
         except Exception as exc:
             logger.info(f"Direct Neo4j connection not active ({exc}).")
 
