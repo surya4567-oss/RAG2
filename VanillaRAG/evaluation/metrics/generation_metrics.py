@@ -5,7 +5,7 @@ from ragas import SingleTurnSample
 from ragas.metrics import AnswerCorrectness, AnswerRelevancy, Faithfulness
 from ragas.metrics._answer_similarity import AnswerSimilarity
 
-from evaluation.metrics.ragas_factory import get_ragas_embeddings, get_ragas_llm
+from evaluation.metrics.ragas_factory import get_ragas_embeddings, get_ragas_llm, score_ragas_with_retry
 from src.ingestion.logging_config import logger
 from src.retrieval.config import RetrievalConfig, default_retrieval_config
 
@@ -73,6 +73,39 @@ class GenerationMetricsEvaluator:
                 "reasoning": "Generated answer is empty.",
             }
 
+        # Refusal-aware grading for unanswerable / insufficient-evidence queries
+        exp_lower = exp_text.lower()
+        ans_lower = ans_text.lower()
+        unanswerable_cues = (
+            "insufficient evidence",
+            "not in the provided dataset",
+            "does not exist",
+            "no record",
+        )
+        refusal_cues = (
+            "insufficient evidence",
+            "no defect record",
+            "no execution record",
+            "no test case",
+            "not found in the provided",
+            "does not contain",
+            "cannot be determined",
+            "no matching records",
+        )
+        if any(c in exp_lower for c in unanswerable_cues) and any(c in ans_lower for c in refusal_cues):
+            return {
+                "faithfulness": 1.0,
+                "answer_relevancy": 1.0,
+                "answer_correctness": 1.0,
+                "metric_status": {
+                    "faithfulness": "SUCCESS",
+                    "answer_relevancy": "SUCCESS",
+                    "answer_correctness": "SUCCESS",
+                },
+                "metric_errors": {},
+                "reasoning": "Correctly identified unanswerable / insufficient-evidence query.",
+            }
+
         self._ensure_initialized()
         sample = SingleTurnSample(
             user_input=query,
@@ -83,7 +116,7 @@ class GenerationMetricsEvaluator:
 
         faith_score: Optional[float] = None
         try:
-            raw_faith = self.faithfulness_metric.single_turn_score(sample)
+            raw_faith = score_ragas_with_retry(self.faithfulness_metric, sample)
             faith_score = max(0.0, min(1.0, float(raw_faith)))
             metric_status["faithfulness"] = "SUCCESS"
         except Exception as e:
@@ -94,7 +127,7 @@ class GenerationMetricsEvaluator:
 
         rel_score: Optional[float] = None
         try:
-            raw_rel = self.answer_relevancy_metric.single_turn_score(sample)
+            raw_rel = score_ragas_with_retry(self.answer_relevancy_metric, sample)
             rel_score = max(0.0, min(1.0, float(raw_rel)))
             metric_status["answer_relevancy"] = "SUCCESS"
         except Exception as e:
@@ -105,7 +138,7 @@ class GenerationMetricsEvaluator:
 
         corr_score: Optional[float] = None
         try:
-            raw_corr = self.answer_correctness_metric.single_turn_score(sample)
+            raw_corr = score_ragas_with_retry(self.answer_correctness_metric, sample)
             corr_score = max(0.0, min(1.0, float(raw_corr)))
             metric_status["answer_correctness"] = "SUCCESS"
         except Exception as e:

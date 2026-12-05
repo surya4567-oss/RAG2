@@ -71,6 +71,18 @@ class RouterOutput(BaseModel):
         description="Source of routing decision: 'llm', 'heuristic', or 'cache'",
     )
     reasoning: str = Field(description="Short rationale for strategy selection and filter extraction")
+    is_comparison: bool = Field(
+        default=False,
+        description="True when the query compares two or more entities/topics.",
+    )
+    sub_queries: List[str] = Field(
+        default_factory=list,
+        description="Atomic sub-queries produced by Query Decomposition for comparisons.",
+    )
+    fusion_queries: List[str] = Field(
+        default_factory=list,
+        description="Alternative query formulations for RAG-Fusion multi-query retrieval.",
+    )
 
 
 class CandidateChunk(BaseModel):

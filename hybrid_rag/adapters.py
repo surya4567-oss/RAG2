@@ -6,8 +6,10 @@ Normalizes heterogeneous retrieval outputs into unified RetrievalEvidence object
 import sys
 import os
 import re
+import json
 import logging
 import importlib
+from contextlib import AsyncExitStack
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional
@@ -18,10 +20,12 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import pandas as pd
+from dotenv import dotenv_values
 
 from hybrid_rag.config import (
     VANILLA_DIR,
     GRAPHRAG_DIR,
+    LEGACY_GRAPHRAG_DIR,
 )
 
 logger = logging.getLogger("hybrid_rag.adapters")
@@ -29,6 +33,8 @@ logger = logging.getLogger("hybrid_rag.adapters")
 # Global in-memory model & driver singletons for fast subsequent loading
 _GLOBAL_VANILLA_PIPELINE = None
 _GLOBAL_NEO4J_DRIVER = None
+_GLOBAL_GRAPHRAG1_STACK = None
+_GLOBAL_GRAPHRAG1_APP = None
 
 # Ensure sub-packages are importable
 if str(VANILLA_DIR) not in sys.path:
@@ -108,15 +114,20 @@ class VanillaRAGAdapter:
 
         if self._pipeline is not None and not self._use_fallback:
             try:
-                # Query Vanilla RAG pipeline
-                res = self._pipeline.run(query)
-                candidates = getattr(res, "candidates", []) or []
-                for i, c in enumerate(candidates[:limit]):
-                    score = getattr(c, "rerank_score", None) or getattr(c, "score", 0.0) or 0.0
+                # Query Vanilla RAG router + adaptive controller directly (HybridRAGWorkflow handles final generation)
+                router_output = self._pipeline.router.route(query)
+                candidates, _, _ = self._pipeline.controller.execute_adaptive_retrieval(
+                    query=query,
+                    router_output=router_output,
+                )
+                for i, c in enumerate((candidates or [])[:limit]):
+                    score = getattr(c, "rerank_score", None)
+                    if score is None:
+                        score = getattr(c, "score", 0.0)
                     evidence_list.append(
                         RetrievalEvidence(
                             content=getattr(c, "text", ""),
-                            score=float(score),
+                            score=float(score or 0.0),
                             source="vanilla_rag",
                             entity_id=getattr(c, "chunk_id", None),
                             rank=i + 1,
@@ -146,7 +157,7 @@ class VanillaRAGAdapter:
         # Try scanning test cases CSV
         tc_csv = VANILLA_DIR / "data" / "testcases.csv"
         if not tc_csv.exists():
-            tc_csv = GRAPHRAG_DIR / "dataset" / "structured" / "testcases.csv"
+            tc_csv = LEGACY_GRAPHRAG_DIR / "dataset" / "structured" / "testcases.csv"
 
         if tc_csv.exists():
             try:
@@ -213,7 +224,7 @@ class VanillaRAGAdapter:
         # Also try scanning defects CSV
         defects_csv = VANILLA_DIR / "data" / "defects_rows.csv"
         if not defects_csv.exists():
-            defects_csv = GRAPHRAG_DIR / "dataset" / "structured" / "defects.csv"
+            defects_csv = LEGACY_GRAPHRAG_DIR / "dataset" / "structured" / "defects.csv"
 
         if defects_csv.exists():
             try:
@@ -260,85 +271,180 @@ class VanillaRAGAdapter:
 # 2. GRAPH RAG ADAPTER
 # ==============================================================================
 
+def _ensure_graphrag1_importable() -> None:
+    """Ensure GraphRAG1's src.* subpackages resolve alongside VanillaRAG's src.*."""
+    graphrag1_str = str(GRAPHRAG_DIR)
+    if graphrag1_str not in sys.path:
+        sys.path.insert(0, graphrag1_str)
+    import src  # noqa: F401
+    src_mod = sys.modules.get("src")
+    graphrag1_src = str(GRAPHRAG_DIR / "src")
+    if src_mod is not None and hasattr(src_mod, "__path__") and graphrag1_src not in src_mod.__path__:
+        src_mod.__path__.append(graphrag1_src)
+    import src.ingestion  # noqa: F401
+    ing_mod = sys.modules.get("src.ingestion")
+    graphrag1_ing = str(GRAPHRAG_DIR / "src" / "ingestion")
+    if ing_mod is not None and hasattr(ing_mod, "__path__") and graphrag1_ing not in ing_mod.__path__:
+        ing_mod.__path__.append(graphrag1_ing)
+
+
+class _ScopedGraphRAG1Env:
+    """Temporarily apply GraphRAG1/.env and default HF cache (where bge-m3 lives) without clobbering VanillaRAG."""
+
+    def __enter__(self):
+        self._saved: Dict[str, Optional[str]] = {}
+        env_vals = dotenv_values(GRAPHRAG_DIR / ".env")
+        for key, val in env_vals.items():
+            if val is not None:
+                self._saved[key] = os.environ.get(key)
+                os.environ[key] = val
+
+        # LightRAG reads LLM_TIMEOUT from os.environ (root .env sets 10s; GraphRAG1 needs 240s)
+        if "LLM_TIMEOUT" not in self._saved:
+            self._saved["LLM_TIMEOUT"] = os.environ.get("LLM_TIMEOUT")
+        os.environ["LLM_TIMEOUT"] = os.environ.get("OLLAMA_TIMEOUT_SECONDS", "240").split(".")[0]
+
+        # If bge-m3 is cached in the user's default HF cache rather than VanillaRAG/.cache, use default HF_HOME
+        vanilla_bge = VANILLA_DIR / ".cache" / "huggingface" / "hub" / "models--BAAI--bge-m3"
+        default_hf = Path.home() / ".cache" / "huggingface"
+        self._saved_hf_consts: Dict[str, Any] = {}
+        if not vanilla_bge.exists() and (default_hf / "hub" / "models--BAAI--bge-m3").exists():
+            for hf_key in ("HF_HOME", "HF_HUB_CACHE", "TRANSFORMERS_CACHE", "SENTENCE_TRANSFORMERS_HOME"):
+                if hf_key not in self._saved:
+                    self._saved[hf_key] = os.environ.get(hf_key)
+                if hf_key == "HF_HOME":
+                    os.environ[hf_key] = str(default_hf)
+                elif hf_key in ("HF_HUB_CACHE", "TRANSFORMERS_CACHE"):
+                    os.environ[hf_key] = str(default_hf / "hub")
+                else:
+                    os.environ.pop(hf_key, None)
+            hf_const = sys.modules.get("huggingface_hub.constants")
+            if hf_const is not None:
+                for attr, new_val in (("HF_HOME", str(default_hf)), ("HF_HUB_CACHE", str(default_hf / "hub"))):
+                    if hasattr(hf_const, attr):
+                        self._saved_hf_consts[attr] = getattr(hf_const, attr)
+                        setattr(hf_const, attr, new_val)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        hf_const = sys.modules.get("huggingface_hub.constants")
+        if hf_const is not None:
+            for attr, prev_val in self._saved_hf_consts.items():
+                setattr(hf_const, attr, prev_val)
+        for key, prev in self._saved.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+
+
 class GraphRAGAdapter:
     """
-    Adapter interfacing with GraphRAG's Knowledge Graph (Neo4j) & Multi-hop traversal.
+    Adapter interfacing with GraphRAG1 (PRISM: Neo4j + LightRAG + OCR fallback).
     """
 
     def __init__(self):
-        self._neo4j_available = False
-        self._neo4j_driver = None
-        self._neo4j_database = os.getenv("NEO4J_DATABASE", "neo4j")
-        self._retriever = None
-        self._assembler = None
+        self._app = None
+        self._initialized = False
 
     async def initialize(self):
-        global _GLOBAL_NEO4J_DRIVER
-        # 1. Reuse existing driver singleton if already connected
-        if _GLOBAL_NEO4J_DRIVER is not None:
-            self._neo4j_driver = _GLOBAL_NEO4J_DRIVER
-            self._neo4j_available = True
+        global _GLOBAL_GRAPHRAG1_STACK, _GLOBAL_GRAPHRAG1_APP
+        if _GLOBAL_GRAPHRAG1_APP is not None:
+            self._app = _GLOBAL_GRAPHRAG1_APP
+            self._initialized = True
             return
 
-        # Connect direct Neo4j Bolt Driver for live Cypher queries
-        try:
-            from neo4j import GraphDatabase
-            uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")
-            user = os.getenv("NEO4J_USER", "neo4j")
-            pwd = os.getenv("NEO4J_PASSWORD", "")
-            self._neo4j_database = os.getenv("NEO4J_DATABASE", "neo4j")
-            driver = GraphDatabase.driver(uri, auth=(user, pwd))
-            with driver.session(database=self._neo4j_database) as s:
-                s.run("RETURN 1").single()
-            self._neo4j_driver = driver
-            _GLOBAL_NEO4J_DRIVER = driver
-            self._neo4j_available = True
-            logger.info("GraphRAG live Neo4j driver connected and cached successfully.")
-        except Exception as exc:
-            logger.info(f"Direct Neo4j connection not active ({exc}).")
+        _ensure_graphrag1_importable()
+        from src.rag.query import open_application
+        from src.rag.indexer import _get_bge_model
 
-        # 2. Optionally load full GraphRAG pipeline modules if enabled
-        if os.getenv("ENABLE_GRAPHRAG_FULL_PIPELINE", "false").lower() == "true":
-            try:
-                retriever_mod = importlib.import_module("graph.hybrid_retriever")
-                assembler_mod = importlib.import_module("graph.context_assembler")
-                HybridRetriever = getattr(retriever_mod, "HybridRetriever")
-                ContextAssembler = getattr(assembler_mod, "ContextAssembler")
+        stack = AsyncExitStack()
+        with _ScopedGraphRAG1Env():
+            app, cfg, _ = await stack.enter_async_context(open_application())
+            _get_bge_model(cfg)
 
-                self._retriever = HybridRetriever()
-                self._assembler = ContextAssembler()
-                await self._retriever.initialize()
-                logger.info("GraphRAG Neo4j HybridRetriever successfully initialized.")
-            except Exception as exc:
-                logger.info(f"GraphRAG full pipeline modules skipped ({exc}).")
+        _GLOBAL_GRAPHRAG1_STACK = stack
+        _GLOBAL_GRAPHRAG1_APP = app
+        self._app = app
+        self._initialized = True
+        logger.info("GraphRAG1 (PRISM) application initialized and cached successfully.")
 
     async def retrieve(self, query: str, limit: int = 5) -> List[RetrievalEvidence]:
         """
-        Executes Graph RAG multi-hop retrieval.
-        Returns high-confidence relational evidence (scores 0.70 - 0.95).
+        Executes GraphRAG1 intent-aware retrieval (deterministic Neo4j + LightRAG + OCR fallback).
+        Returns normalized RetrievalEvidence objects (scores 0.75 - 0.95).
         """
-        # Method A: Try full GraphRAG HybridRetriever if available
-        if self._retriever is not None:
-            try:
-                res = await self._retriever.retrieve(query)
-                context = self._assembler.assemble(res)
-                evidence = self._parse_graph_context(context, limit)
-                if evidence:
-                    return evidence
-            except Exception as e:
-                logger.warning(f"Live GraphRAG retriever call failed: {e}. Falling back to Cypher engine.")
+        if not self._initialized or self._app is None:
+            await self.initialize()
 
-        # Method B: Direct Live Neo4j Cypher Traversal
-        if self._neo4j_available and self._neo4j_driver is not None:
-            try:
-                live_evidence = self._live_neo4j_retrieve(query, limit)
-                if live_evidence:
-                    return live_evidence
-            except Exception as e:
-                logger.warning(f"Live Neo4j Cypher traversal failed: {e}. Falling back to Dataset Engine.")
+        with _ScopedGraphRAG1Env():
+            outcome = await self._app.ask(query, view="data")
 
-        # Method C: High-fidelity Dataset Engine fallback
-        return self._graph_dataset_engine_retrieve(query, limit)
+        if outcome.error or outcome.insufficient:
+            logger.warning(f"GraphRAG1 returned no sufficient evidence (error={outcome.error}, insufficient={outcome.insufficient}).")
+            return []
+
+        evidence_list: List[RetrievalEvidence] = []
+        data = outcome.data or {}
+
+        # 1. Exact Neo4j aggregation result (count / list)
+        agg = data.get("aggregation")
+        if agg:
+            evidence_list.append(
+                RetrievalEvidence(
+                    content=outcome.text or json.dumps(agg, ensure_ascii=False),
+                    score=0.95,
+                    source="graph_rag",
+                    entity_id="aggregation",
+                    rank=1,
+                    metadata={"workspace": outcome.workspace, "route": outcome.route, "aggregation": agg},
+                )
+            )
+
+        # 2. Retrieved source chunks (from prism_qa or prism_qa_ocr)
+        for i, chunk in enumerate(data.get("chunks", []) or []):
+            content = (chunk.get("content") or "").strip()
+            if not content:
+                continue
+            evidence_list.append(
+                RetrievalEvidence(
+                    content=content,
+                    score=round(max(0.75, 0.95 - i * 0.03), 4),
+                    source="graph_rag",
+                    entity_id=chunk.get("chunk_id") or chunk.get("file_path"),
+                    rank=len(evidence_list) + 1,
+                    metadata={
+                        "workspace": outcome.workspace,
+                        "route": outcome.route,
+                        "file_path": chunk.get("file_path"),
+                        "fallback": outcome.fallback_reason,
+                    },
+                )
+            )
+            if len(evidence_list) >= limit:
+                return evidence_list[:limit]
+
+        # 3. Fallback to entity/relationship summaries if no chunks were returned
+        if not evidence_list:
+            for ent in (data.get("entities") or [])[:limit]:
+                name = ent.get("entity_name", "")
+                desc = ent.get("description", "")
+                props = ent.get("properties") or {}
+                text = f"{name}: {desc}" if desc else f"{name} {json.dumps(props, ensure_ascii=False)}"
+                evidence_list.append(
+                    RetrievalEvidence(
+                        content=text.strip(),
+                        score=0.85,
+                        source="graph_rag",
+                        entity_id=name or None,
+                        rank=len(evidence_list) + 1,
+                        metadata={"workspace": outcome.workspace, "route": outcome.route},
+                    )
+                )
+
+        return evidence_list[:limit]
+
+    # Legacy methods retained below only if explicitly invoked; primary path uses GraphRAG1 above.
 
     def _live_neo4j_retrieve(self, query: str, limit: int = 5) -> List[RetrievalEvidence]:
         """Executes live Cypher multi-hop graph queries against the active Neo4j database."""

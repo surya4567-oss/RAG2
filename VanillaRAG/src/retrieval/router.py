@@ -15,6 +15,7 @@ from src.ingestion.logging_config import logger
 from src.retrieval.config import RetrievalConfig, default_retrieval_config
 from src.retrieval.llm_factory import get_chat_llm
 from src.retrieval.prompts import ROUTER_SYSTEM_PROMPT, ROUTER_USER_PROMPT
+from src.retrieval.query_decomposer import DynamicQueryProcessor
 from src.retrieval.schemas import RetrievalMode, RetrievalRoute, RouterOutput
 
 
@@ -488,6 +489,53 @@ class LLMQueryRouter:
 
         regex_ids = self.extract_regex_identifiers(clean_q)
         heuristic_class = self.classify_intent_and_mode(clean_q, regex_ids)
+
+        is_comparison = False
+        sub_queries: list[str] = []
+        if getattr(self.config, "enable_query_decomposition", True):
+            is_comparison, sub_queries = DynamicQueryProcessor.detect_and_decompose_comparison(
+                clean_q, llm=None
+            )
+
+        if is_comparison and sub_queries:
+            return RouterOutput(
+                intent=f"Comparison query decomposed into {len(sub_queries)} sub-queries",
+                strategy=RetrievalRoute.HYBRID,
+                fallback_strategy=RetrievalRoute.DENSE,
+                retrieval_mode=RetrievalMode.CONCEPTUAL,
+                extracted_identifiers=regex_ids,
+                validated_filters={},
+                routing_source="query_decomposition",
+                reasoning="Comparison query decomposed into independent atomic sub-queries.",
+                is_comparison=True,
+                sub_queries=sub_queries,
+            )
+
+        if (
+            getattr(self.config, "dynamic_mode", False)
+            and not regex_ids
+            and not heuristic_class.get("target_document_types")
+        ):
+            is_conc = heuristic_class.get("retrieval_mode") == RetrievalMode.CONCEPTUAL
+            fusion_queries: list[str] = []
+            if is_conc and getattr(self.config, "enable_rag_fusion", True):
+                fusion_queries = DynamicQueryProcessor.generate_rag_fusion_queries(
+                    clean_q,
+                    num_queries=getattr(self.config, "rag_fusion_num_queries", 3),
+                    llm=None,
+                )
+            return RouterOutput(
+                intent=f"Dynamic retrieval for: {clean_q[:80]}",
+                strategy=RetrievalRoute.DENSE if is_conc else RetrievalRoute.HYBRID,
+                fallback_strategy=RetrievalRoute.HYBRID if is_conc else RetrievalRoute.DENSE,
+                retrieval_mode=heuristic_class.get("retrieval_mode", RetrievalMode.CONCEPTUAL),
+                extracted_identifiers={},
+                validated_filters={},
+                routing_source="dynamic_hybrid",
+                reasoning="Dynamic mode: no domain-specific QA IDs detected; running schema-agnostic retrieval.",
+                fusion_queries=fusion_queries,
+            )
+
         llm = self._get_llm()
 
         if llm is None:

@@ -71,3 +71,40 @@ def reciprocal_rank_fusion(
         fused_candidates.append(fused_chunk)
 
     return fused_candidates
+
+
+def multi_query_rrf(
+    ranked_lists: List[List[CandidateChunk]],
+    k: int = 60,
+    top_n: int = 50,
+) -> List[CandidateChunk]:
+    """Fuse an arbitrary number of ranked candidate lists using Reciprocal Rank Fusion."""
+    fused_scores: Dict[str, float] = {}
+    chunk_map: Dict[str, CandidateChunk] = {}
+
+    for ranked in ranked_lists:
+        for rank, candidate in enumerate(ranked, start=1):
+            cid = candidate.chunk_id
+            fused_scores[cid] = fused_scores.get(cid, 0.0) + (1.0 / (k + rank))
+            if cid not in chunk_map:
+                chunk_map[cid] = candidate
+
+    sorted_ids = sorted(fused_scores.keys(), key=lambda x: fused_scores[x], reverse=True)
+    fused: List[CandidateChunk] = []
+    for new_rank, cid in enumerate(sorted_ids[:top_n], start=1):
+        base = chunk_map[cid]
+        fused.append(
+            CandidateChunk(
+                chunk_id=base.chunk_id,
+                text=base.text,
+                score=round(fused_scores[cid], 6),
+                original_rank=new_rank,
+                retrieval_route="rag_fusion",
+                metadata=dict(base.metadata or {}),
+                dense_rank=base.dense_rank,
+                sparse_rank=base.sparse_rank,
+                rrf_score=round(fused_scores[cid], 6),
+                rerank_score=base.rerank_score,
+            )
+        )
+    return fused

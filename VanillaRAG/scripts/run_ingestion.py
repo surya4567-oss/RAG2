@@ -50,6 +50,19 @@ def main():
         default=None,
         help="Batch size for embedding and indexing.",
     )
+    parser.add_argument(
+        "--cleanup-mode",
+        type=str,
+        choices=["incremental", "full"],
+        default=None,
+        help="LangChain SQLRecordManager cleanup mode: 'incremental' (default, keeps existing & adds new) or 'full' (replaces old dataset with new dataset).",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default=None,
+        help="Dataset directory to ingest (overrides DATA_DIR in .env).",
+    )
 
     args = parser.parse_args()
 
@@ -66,6 +79,10 @@ def main():
     if args.batch_size:
         config.index_batch_size = args.batch_size
         config.embedding_batch_size = min(32, args.batch_size)
+    if args.cleanup_mode:
+        config.cleanup_mode = args.cleanup_mode
+    if args.data_dir:
+        config.data_dir = Path(args.data_dir)
 
     pipeline = IngestionPipeline(config=config)
     json_path, md_path = pipeline.run()

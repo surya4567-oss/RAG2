@@ -24,6 +24,7 @@ class IndexingResult:
     points_updated: int = 0
     points_failed: int = 0
     points_skipped: int = 0
+    points_deleted: int = 0
     collection_final_count: int = 0
     smoke_test_passed: bool = False
     smoke_test_details: Dict[str, Any] = field(default_factory=dict)
@@ -332,3 +333,144 @@ class QdrantIndexer:
 
         del self._manifest["sources"][source_filename]
         self._save_manifest()
+
+
+class LangChainHybridIndexer:
+    """LangChain-native hybrid indexer using QdrantVectorStore + FastEmbedSparse + SQLRecordManager.
+
+    Replaces manual dense batching, ingestion_manifest.json, and separate sparse migration scripts.
+    Supports both:
+      - cleanup_mode='incremental': adds/updates new data in existing datasets and skips unchanged chunks.
+      - cleanup_mode='full': replaces old dataset vectors with the new dataset cleanly.
+    """
+
+    def __init__(
+        self,
+        config: Optional[PipelineConfig] = None,
+        vector_store: Optional[QdrantManager] = None,
+        embeddings: Optional[Any] = None,
+        sparse_embeddings: Optional[Any] = None,
+    ):
+        self.config = config or default_config
+        self.vector_store = vector_store or QdrantManager(self.config)
+        self.embeddings = embeddings or LocalBGEEmbeddings(self.config)
+        self.sparse_embeddings = sparse_embeddings
+
+    def _get_sparse_embeddings(self):
+        if self.sparse_embeddings is None:
+            from langchain_qdrant import FastEmbedSparse
+            self.sparse_embeddings = FastEmbedSparse(
+                model_name=self.config.sparse_model_name
+            )
+        return self.sparse_embeddings
+
+    def _get_record_manager(self):
+        from langchain_classic.indexes import SQLRecordManager
+
+        db_url = self.config.record_manager_db_url
+        if not db_url:
+            db_path = (self.config.processed_dir / "record_manager.db").resolve()
+            db_url = f"sqlite:///{db_path.as_posix()}"
+
+        record_manager = SQLRecordManager(
+            namespace=f"qdrant/{self.config.qdrant_collection}",
+            db_url=db_url,
+        )
+        record_manager.create_schema()
+        return record_manager
+
+    def index_chunks(self, chunks: List[Document]) -> IndexingResult:
+        """Index chunks into Qdrant (dense + sparse BM25) using LangChain Indexing API."""
+        from langchain_classic.indexes import index
+        from langchain_qdrant import QdrantVectorStore, RetrievalMode
+
+        result = IndexingResult(total_chunks=len(chunks))
+        start_time = time.perf_counter()
+
+        # Ensure collection has both dense ('') and sparse ('bm25') vector configs
+        self.vector_store.ensure_collection()
+        self.vector_store.ensure_sparse_vector(self.config.sparse_vector_name)
+
+        cleanup_mode = self.config.cleanup_mode
+        if cleanup_mode not in ("incremental", "full", "scoped_full", None):
+            logger.warning(
+                f"Unknown cleanup_mode '{cleanup_mode}', defaulting to 'incremental'."
+            )
+            cleanup_mode = "incremental"
+
+        if not chunks and cleanup_mode != "full":
+            logger.warning("No chunks to index.")
+            result.collection_final_count = self.vector_store.get_point_count()
+            return result
+
+        logger.info("=" * 70)
+        logger.info(f"LangChain Hybrid Indexing started: {len(chunks):,} chunks")
+        logger.info(f"Collection: {self.config.qdrant_collection} | Cleanup mode: {cleanup_mode}")
+        logger.info(f"Dense model: {self.config.embedding_model} | Sparse model: {self.config.sparse_model_name}")
+        logger.info("=" * 70)
+
+        lc_store = QdrantVectorStore(
+            client=self.vector_store.client,
+            collection_name=self.config.qdrant_collection,
+            embedding=self.embeddings,
+            retrieval_mode=RetrievalMode.HYBRID,
+            vector_name="",
+            sparse_embedding=self._get_sparse_embeddings(),
+            sparse_vector_name=self.config.sparse_vector_name,
+        )
+
+        record_manager = self._get_record_manager()
+
+        def _sha256_uuid_encoder(doc: Document) -> str:
+            import hashlib
+            stable_meta = {
+                k: v for k, v in (doc.metadata or {}).items()
+                if k != "ingestion_timestamp"
+            }
+            payload_str = json.dumps(stable_meta, sort_keys=True, default=str)
+            digest = hashlib.sha256(
+                f"{doc.page_content}\n{payload_str}".encode("utf-8")
+            ).hexdigest()
+            return str(uuid.UUID(digest[:32]))
+
+        lc_result = index(
+            docs_source=chunks,
+            record_manager=record_manager,
+            vector_store=lc_store,
+            batch_size=max(1, self.config.index_batch_size),
+            cleanup=cleanup_mode,
+            source_id_key="source",
+            key_encoder=_sha256_uuid_encoder,
+        )
+
+        result.points_inserted = int(lc_result.get("num_added", 0))
+        result.points_updated = int(lc_result.get("num_updated", 0))
+        result.points_skipped = int(lc_result.get("num_skipped", 0))
+        result.points_deleted = int(lc_result.get("num_deleted", 0))
+        result.collection_final_count = self.vector_store.get_point_count()
+
+        elapsed = time.perf_counter() - start_time
+        logger.info(
+            f"LangChain Indexing complete in {elapsed:.2f}s | "
+            f"Added: {result.points_inserted:,} | Updated: {result.points_updated:,} | "
+            f"Skipped: {result.points_skipped:,} | Deleted: {result.points_deleted:,} | "
+            f"Total in Qdrant: {result.collection_final_count:,}"
+        )
+
+        # Hybrid smoke test
+        if result.collection_final_count > 0 and chunks:
+            try:
+                sample_query = chunks[0].page_content[:120]
+                hits = lc_store.similarity_search(sample_query, k=1)
+                result.smoke_test_passed = len(hits) > 0
+                result.smoke_test_details = {
+                    "query": sample_query[:60],
+                    "hits_count": len(hits),
+                    "mode": "hybrid",
+                }
+            except Exception as exc:
+                logger.warning(f"Hybrid smoke test warning: {exc}")
+                result.smoke_test_passed = False
+                result.smoke_test_details = {"error": str(exc)}
+
+        return result

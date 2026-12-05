@@ -134,6 +134,12 @@ class PipelineConfig:
     dry_run: bool = False
     source_filter: Optional[str] = None
     sample_limit: Optional[int] = None
+    cleanup_mode: str = field(
+        default_factory=lambda: os.getenv("INGESTION_CLEANUP_MODE", "incremental")
+    )
+    record_manager_db_url: Optional[str] = field(
+        default_factory=lambda: os.getenv("RECORD_MANAGER_DB_URL") or None
+    )
 
     def __post_init__(self):
         self.data_dir = Path(self.data_dir)

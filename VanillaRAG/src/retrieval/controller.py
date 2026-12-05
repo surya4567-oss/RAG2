@@ -18,6 +18,7 @@ from qdrant_client.http import models
 from src.ingestion.logging_config import logger
 from src.retrieval.config import RetrievalConfig, default_retrieval_config
 from src.retrieval.dense_retriever import DenseRetriever
+from src.retrieval.fusion import multi_query_rrf, reciprocal_rank_fusion
 from src.retrieval.hybrid_retriever import HybridRetriever
 from src.retrieval.keyword_retriever import KeywordRetriever
 from src.retrieval.reranker import LocalCrossEncoderReranker
@@ -585,13 +586,38 @@ class QueryAdaptiveRetrievalController:
         if override_filters:
             filters.update(override_filters)
 
-        # 1. Initial vector retrieval with router-selected strategy and filters.
+        # 1. Initial retrieval: supports Query Decomposition (comparisons),
+        # RAG-Fusion (multi-query RRF), and Progressive Filter Relaxation.
         retrieval_start = time.perf_counter()
-        raw_candidates = self._execute_initial_retrieval(
-            strategy=strategy,
-            query=query,
-            filters=filters or None,
-        )
+        if (
+            getattr(self.config, "enable_query_decomposition", True)
+            and getattr(router_output, "is_comparison", False)
+            and getattr(router_output, "sub_queries", None)
+        ):
+            raw_candidates = self._execute_comparison_retrieval(
+                strategy=strategy,
+                sub_queries=router_output.sub_queries,
+                filters=filters or None,
+                telemetry=telemetry,
+            )
+        elif (
+            getattr(self.config, "enable_rag_fusion", True)
+            and getattr(router_output, "fusion_queries", None)
+        ):
+            raw_candidates = self._execute_rag_fusion_retrieval(
+                strategy=strategy,
+                query=query,
+                fusion_queries=router_output.fusion_queries,
+                filters=filters or None,
+                telemetry=telemetry,
+            )
+        else:
+            raw_candidates = self._execute_with_filter_relaxation(
+                strategy=strategy,
+                query=query,
+                filters=filters or None,
+                telemetry=telemetry,
+            )
         telemetry["initial_retrieval_duration_seconds"] = round(
             time.perf_counter() - retrieval_start, 3
         )
@@ -600,7 +626,7 @@ class QueryAdaptiveRetrievalController:
 
         # 2. Controlled fallback: exact metadata lookup first, then query retrieval
         # without restrictive filters. The relaxed retrieval is recorded explicitly.
-        fallback_applied = False
+        fallback_applied = bool(telemetry.get("filter_fallback_applied", False))
         if not raw_candidates:
             if filters:
                 logger.info(
@@ -736,6 +762,13 @@ class QueryAdaptiveRetrievalController:
                 limit_per_modality=self.config.expansion_top_k,
             )
 
+        # 4B. Sibling chunk expansion: for split multi-chunk documents (e.g. SRS tables),
+        # fetch sibling chunks sharing parent_document_id so headers (_c0) bring in body (_c1, _c2).
+        sibling_candidates = self._expand_sibling_chunks(raw_candidates)
+        if sibling_candidates:
+            expanded_candidates.extend(sibling_candidates)
+            telemetry["sibling_chunks_expanded"] = len(sibling_candidates)
+
         telemetry["expansion_duration_seconds"] = round(
             time.perf_counter() - expansion_start, 3
         )
@@ -762,10 +795,8 @@ class QueryAdaptiveRetrievalController:
         telemetry["has_requested_attribute"] = assessment.has_requested_attribute
         telemetry["attribute_values_found"] = assessment.attribute_values_found
 
-        # Keep a larger evidence set when multiple modalities were combined.
+        # Strictly respect configured FINAL_EVIDENCE_TOP_K to avoid LLM context/VRAM overflow.
         final_k = self.config.final_evidence_top_k
-        if should_expand or len(assessment.document_types_present) > 1:
-            final_k = max(final_k, 12)
 
         # 7. Rerank AFTER expansion and deduplication, so all evidence competes
         # in one cross-encoder ranking pass.
@@ -776,11 +807,20 @@ class QueryAdaptiveRetrievalController:
             else:
                 pool_to_rerank = combined[: self.config.reranker_top_k]
 
-            evidence_chunks = self.reranker.rerank(
+            rerank_k = (
+                max(final_k, len(router_output.sub_queries) * 2)
+                if getattr(router_output, "is_comparison", False) and getattr(router_output, "sub_queries", None)
+                else final_k
+            )
+            reranked_pool = self.reranker.rerank(
                 query=query,
                 candidates=pool_to_rerank,
-                top_k=final_k,
+                top_k=len(pool_to_rerank),
             )
+            if getattr(router_output, "is_comparison", False) and getattr(router_output, "sub_queries", None):
+                evidence_chunks = self._balance_comparison_chunks(reranked_pool, rerank_k)
+            else:
+                evidence_chunks = reranked_pool[:rerank_k]
             telemetry["reranker_used"] = True
         else:
             evidence_chunks = combined[:final_k]
@@ -789,6 +829,14 @@ class QueryAdaptiveRetrievalController:
         telemetry["reranker_duration_seconds"] = round(
             time.perf_counter() - rerank_start, 3
         )
+
+        # 8. Retrieval Evaluator gate (CRAG-inspired relevance threshold without web search)
+        evidence_chunks, assessment = self._apply_retrieval_evaluator(
+            evidence_chunks=evidence_chunks,
+            assessment=assessment,
+            telemetry=telemetry,
+        )
+
         telemetry["final_evidence_count"] = len(evidence_chunks)
         telemetry["controller_duration_seconds"] = round(
             time.perf_counter() - controller_start, 3
@@ -806,3 +854,257 @@ class QueryAdaptiveRetrievalController:
         )
 
         return evidence_chunks, assessment, telemetry
+
+    def _execute_with_filter_relaxation(
+        self,
+        strategy: RetrievalRoute,
+        query: str,
+        filters: Optional[Dict[str, Any]],
+        telemetry: Dict[str, Any],
+    ) -> List[CandidateChunk]:
+        """Progressive Filter Relaxation: strict AND -> drop non-ID filters -> soft unfiltered hybrid."""
+        candidates = self._execute_initial_retrieval(
+            strategy=strategy,
+            query=query,
+            filters=filters,
+        )
+        if candidates or not filters or not getattr(self.config, "enable_filter_relaxation", True):
+            return candidates
+
+        telemetry["filter_relaxation_applied"] = True
+        id_keys = {"defect_id", "test_case_id", "execution_id", "requirement_id", "record_id"}
+
+        # Tier 2: Progressively drop non-ID filters one at a time
+        non_id_keys = [k for k in filters.keys() if k not in id_keys]
+        relaxed = dict(filters)
+        for drop_key in non_id_keys:
+            relaxed.pop(drop_key, None)
+            if not relaxed:
+                break
+            candidates = self._execute_initial_retrieval(
+                strategy=strategy,
+                query=query,
+                filters=relaxed,
+            )
+            if candidates:
+                telemetry["filter_relaxation_tier"] = f"dropped_{drop_key}"
+                telemetry["filter_fallback_applied"] = True
+                return candidates
+
+        # Tier 3: Soft unfiltered hybrid search appending filter values as keywords
+        soft_terms = " ".join(str(v) for v in filters.values() if v is not None)
+        soft_query = f"{query} {soft_terms}".strip()
+        candidates = self._execute_initial_retrieval(
+            strategy=RetrievalRoute.HYBRID,
+            query=soft_query,
+            filters=None,
+        )
+        if candidates:
+            telemetry["filter_relaxation_tier"] = "soft_unfiltered_hybrid"
+            telemetry["filter_fallback_applied"] = True
+        return candidates
+
+    def _execute_comparison_retrieval(
+        self,
+        strategy: RetrievalRoute,
+        sub_queries: List[str],
+        filters: Optional[Dict[str, Any]],
+        telemetry: Dict[str, Any],
+    ) -> List[CandidateChunk]:
+        """Run balanced retrieval independently for each decomposed comparison sub-query."""
+        telemetry["query_decomposition_applied"] = True
+        telemetry["sub_queries"] = list(sub_queries)
+
+        branch_lists: List[List[CandidateChunk]] = []
+        import re
+        id_extractors = [
+            ("test_case_id", re.compile(r"\b(TC[-_]?\d+)\b", re.IGNORECASE)),
+            ("defect_id", re.compile(r"\b((?:BUG|DEFECT|ISSUE)[-_]?\d+)\b", re.IGNORECASE)),
+            ("execution_id", re.compile(r"\b((?:EXEC|RUN)[-_]?\d+)\b", re.IGNORECASE)),
+            ("requirement_id", re.compile(r"\b((?:REQ|FR[-_][A-Z]+|NFR[-_][A-Z]+)[-_]?\d+)\b", re.IGNORECASE)),
+        ]
+        for sub_q in sub_queries:
+            branch_filters = dict(filters or {})
+            for fkey, pat in id_extractors:
+                m = pat.search(sub_q)
+                if m:
+                    branch_filters[fkey] = m.group(1).upper()
+            hits = self._execute_with_filter_relaxation(
+                strategy=strategy,
+                query=sub_q,
+                filters=branch_filters or None,
+                telemetry=telemetry,
+            )
+            for h in hits:
+                h.metadata = dict(h.metadata or {})
+                h.metadata["_sub_query"] = sub_q
+            if hits:
+                branch_lists.append(hits)
+
+        if not branch_lists:
+            return []
+
+        # Interleave results round-robin across sub-queries so both sides are balanced
+        interleaved: List[CandidateChunk] = []
+        max_len = max(len(b) for b in branch_lists)
+        for idx in range(max_len):
+            for branch in branch_lists:
+                if idx < len(branch):
+                    interleaved.append(branch[idx])
+        return self._deduplicate_candidates(interleaved)
+
+    @staticmethod
+    def _balance_comparison_chunks(
+        reranked_pool: List[CandidateChunk],
+        limit: int,
+    ) -> List[CandidateChunk]:
+        """Guarantee at least one top chunk per _sub_query branch after reranking."""
+        by_branch: Dict[str, List[CandidateChunk]] = {}
+        untagged: List[CandidateChunk] = []
+        for c in reranked_pool:
+            sq = (c.metadata or {}).get("_sub_query")
+            if sq:
+                by_branch.setdefault(str(sq), []).append(c)
+            else:
+                untagged.append(c)
+
+        if not by_branch:
+            return reranked_pool[:limit]
+
+        selected: List[CandidateChunk] = []
+        seen_ids = set()
+        # First pass: top 1 chunk from each comparison branch
+        for branch_chunks in by_branch.values():
+            for c in branch_chunks:
+                if c.chunk_id not in seen_ids:
+                    selected.append(c)
+                    seen_ids.add(c.chunk_id)
+                    break
+
+        # Fill remaining slots in reranked order
+        for c in reranked_pool:
+            if len(selected) >= limit:
+                break
+            if c.chunk_id not in seen_ids:
+                selected.append(c)
+                seen_ids.add(c.chunk_id)
+        return selected[:limit]
+
+    def _execute_rag_fusion_retrieval(
+        self,
+        strategy: RetrievalRoute,
+        query: str,
+        fusion_queries: List[str],
+        filters: Optional[Dict[str, Any]],
+        telemetry: Dict[str, Any],
+    ) -> List[CandidateChunk]:
+        """Run RAG-Fusion across original + generated query variations and merge via RRF."""
+        telemetry["rag_fusion_applied"] = True
+        all_queries = [query] + [q for q in fusion_queries if q.lower() != query.lower()]
+        telemetry["rag_fusion_queries"] = all_queries
+
+        # Upgrade DENSE -> HYBRID during RAG-Fusion so BM25 catches exact domain terms
+        effective_strategy = (
+            RetrievalRoute.HYBRID
+            if strategy == RetrievalRoute.DENSE and self.hybrid_retriever is not None
+            else strategy
+        )
+
+        ranked_lists: List[List[CandidateChunk]] = []
+        for q_var in all_queries:
+            hits = self._execute_with_filter_relaxation(
+                strategy=effective_strategy,
+                query=q_var,
+                filters=filters,
+                telemetry=telemetry,
+            )
+            if hits:
+                ranked_lists.append(hits)
+
+        if not ranked_lists:
+            return []
+        if len(ranked_lists) == 1:
+            return ranked_lists[0]
+
+        return multi_query_rrf(
+            ranked_lists=ranked_lists,
+            k=self.config.rrf_k,
+            top_n=max(self.config.dense_top_k, self.config.sparse_top_k),
+        )
+
+    def _expand_sibling_chunks(
+        self,
+        candidates: List[CandidateChunk],
+        max_parents: int = 3,
+        limit_per_parent: int = 6,
+    ) -> List[CandidateChunk]:
+        """Fetch sibling chunks sharing parent_document_id for split multi-chunk documents."""
+        if not candidates or getattr(self, "client", None) is None:
+            return []
+
+        parent_ids: List[str] = []
+        seen_parents = set()
+        for c in candidates[:10]:
+            pid = (c.metadata or {}).get("parent_document_id")
+            if pid and pid not in seen_parents:
+                seen_parents.add(pid)
+                parent_ids.append(str(pid))
+                if len(parent_ids) >= max_parents:
+                    break
+
+        if not parent_ids:
+            return []
+
+        siblings: List[CandidateChunk] = []
+        for pid in parent_ids:
+            try:
+                pts = self._retrieve_by_metadata_scroll(
+                    filters={"parent_document_id": pid},
+                    limit=limit_per_parent,
+                )
+                siblings.extend(pts)
+            except Exception as exc:
+                logger.debug(f"Sibling chunk expansion skipped for {pid}: {exc}")
+        return siblings
+
+    def _apply_retrieval_evaluator(
+        self,
+        evidence_chunks: List[CandidateChunk],
+        assessment: RetrievalQualityAssessment,
+        telemetry: Dict[str, Any],
+    ) -> Tuple[List[CandidateChunk], RetrievalQualityAssessment]:
+        """Retrieval Evaluator gate: reject chunks if max reranker logit falls below threshold."""
+        if (
+            not getattr(self.config, "enable_retrieval_evaluator", True)
+            or not telemetry.get("reranker_used")
+            or not evidence_chunks
+        ):
+            return evidence_chunks, assessment
+
+        scores = [c.rerank_score for c in evidence_chunks if c.rerank_score is not None]
+        if not scores:
+            return evidence_chunks, assessment
+
+        max_score = max(scores)
+        min_threshold = getattr(self.config, "reranker_min_score", -2.5)
+        telemetry["max_rerank_score"] = round(float(max_score), 4)
+
+        if max_score < min_threshold:
+            logger.info(
+                "Retrieval Evaluator rejected %d chunks (max_rerank_score=%.3f < %.3f).",
+                len(evidence_chunks),
+                max_score,
+                min_threshold,
+            )
+            telemetry["retrieval_evaluator_rejected"] = True
+            telemetry["quality_status"] = "insufficient"
+            assessment.is_sufficient = False
+            assessment.quality_status = "insufficient"
+            assessment.reasoning = (
+                f"Retrieval Evaluator rejected low-relevance candidates "
+                f"(max reranker score {max_score:.3f} < threshold {min_threshold:.3f})."
+            )
+            return [], assessment
+
+        telemetry["retrieval_evaluator_rejected"] = False
+        return evidence_chunks, assessment

@@ -27,7 +27,10 @@ data/processed/
 data/quarantine/
 data/qdrant_db/
 data/data1/
-GraphRAG/dumps/
+GraphRAG/
+GraphRAG1/rag_storage/
+GraphRAG1/processed/
+GraphRAG1/dataset/
 *.dump
 reports/
 

@@ -1,6 +1,7 @@
 """Enriches logical documents with standardized common and source-specific metadata."""
 
 import hashlib
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from langchain_core.documents import Document
 
@@ -106,19 +107,34 @@ class MetadataEnricher:
                 reasons=inconsistency_reasons,
             )
         else:
-            meta = BaseMetadata(
-                source=source_file,
-                source_path=source_file,
-                source_type=SourceType.CSV,
-                document_type=DocumentType.TEST_CASE,
-                record_id=record_id,
-                document_id=doc_id,
-                content_hash=content_hash,
-                dataset_version=self.config.dataset_version,
-                schema_version=self.config.schema_version,
-                is_cross_consistent=is_consistent,
-                inconsistency_reasons=inconsistency_reasons,
+            # Dynamic, schema-agnostic enrichment for arbitrary datasets
+            from datetime import datetime, timezone
+            file_type = str(doc.metadata.get("file_type") or "generic")
+            row_or_page = doc.metadata.get("row", doc.metadata.get("page", 0))
+            dynamic_record_id = (
+                str(record_id)
+                if record_id != "unknown"
+                else f"{Path(source_file).stem}_{row_or_page}_{content_hash[:8]}"
             )
+            dynamic_doc_id = f"doc_{file_type}_{dynamic_record_id}"
+
+            merged_meta = dict(doc.metadata)
+            merged_meta.update(
+                {
+                    "source": source_file,
+                    "source_path": str(doc.metadata.get("source_path") or source_file),
+                    "file_type": file_type,
+                    "document_type": doc_type or file_type,
+                    "record_id": dynamic_record_id,
+                    "document_id": dynamic_doc_id,
+                    "content_hash": content_hash,
+                    "dataset_version": self.config.dataset_version,
+                    "schema_version": self.config.schema_version,
+                    "ingestion_timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            doc.metadata = sanitize_payload(merged_meta)
+            return doc
 
         # Sanitize dictionary for vector store payload
         payload = sanitize_payload(meta.model_dump())

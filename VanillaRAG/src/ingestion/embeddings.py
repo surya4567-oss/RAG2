@@ -10,11 +10,13 @@ from typing import List, Optional
 # Ensure HuggingFace cache uses drive E where ample space is available
 os.environ.setdefault("HF_HOME", str(Path(__file__).parent.parent.parent / ".cache" / "huggingface"))
 
+from langchain_core.embeddings import Embeddings
+
 from src.ingestion.config import PipelineConfig, default_config
 from src.ingestion.logging_config import logger
 
 
-class LocalBGEEmbeddings:
+class LocalBGEEmbeddings(Embeddings):
     """Local BGE embeddings with CUDA support and configurable batching."""
 
     def __init__(self, config: Optional[PipelineConfig] = None):
@@ -113,6 +115,17 @@ class LocalBGEEmbeddings:
                 gc.collect()
 
         return all_embeddings
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        """LangChain Embeddings interface: embed a list of documents."""
+        return self.embed_texts(texts)
+
+    def embed_query(self, text: str) -> List[float]:
+        """LangChain Embeddings interface: embed a single query string."""
+        self._load_model()
+        vector = self._model.embed_query(text)
+        self.validate_vector(vector)
+        return vector
 
     def embed_query(self, query: str) -> List[float]:
         """Generate and validate a single query embedding."""

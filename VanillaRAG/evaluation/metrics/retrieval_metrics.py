@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Optional
 from ragas import SingleTurnSample
 from ragas.metrics import ContextPrecision, ContextRecall
 
-from evaluation.metrics.ragas_factory import get_ragas_llm
+from evaluation.metrics.ragas_factory import get_ragas_llm, score_ragas_with_retry
 from src.ingestion.logging_config import logger
 from src.retrieval.config import RetrievalConfig, default_retrieval_config
 
@@ -63,7 +63,7 @@ class RagasRetrievalEvaluator:
 
         precision_score: Optional[float] = None
         try:
-            raw_prec = self.context_precision_metric.single_turn_score(sample)
+            raw_prec = score_ragas_with_retry(self.context_precision_metric, sample)
             precision_score = max(0.0, min(1.0, float(raw_prec)))
             metric_status["context_precision"] = "SUCCESS"
         except Exception as e:
@@ -74,7 +74,7 @@ class RagasRetrievalEvaluator:
 
         recall_score: Optional[float] = None
         try:
-            raw_rec = self.context_recall_metric.single_turn_score(sample)
+            raw_rec = score_ragas_with_retry(self.context_recall_metric, sample)
             recall_score = max(0.0, min(1.0, float(raw_rec)))
             metric_status["context_recall"] = "SUCCESS"
         except Exception as e:

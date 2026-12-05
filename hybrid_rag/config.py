@@ -1,6 +1,6 @@
 """
 Central Configuration for the Hybrid RAG Pipeline.
-Binds VanillaRAG, GraphRAG, and the Kaggle LLM service.
+Binds VanillaRAG, GraphRAG1, and the Kaggle LLM service.
 """
 
 import os
@@ -10,7 +10,8 @@ from dotenv import load_dotenv
 # Base paths
 ROOT_DIR = Path(__file__).resolve().parent.parent
 VANILLA_DIR = ROOT_DIR / "VanillaRAG"
-GRAPHRAG_DIR = ROOT_DIR / "GraphRAG"
+GRAPHRAG_DIR = ROOT_DIR / "GraphRAG1"
+LEGACY_GRAPHRAG_DIR = ROOT_DIR / "GraphRAG"
 
 # Route HuggingFace, PyTorch, and Transformers cache to pre-downloaded cache in VanillaRAG/.cache
 CACHE_DIR = VANILLA_DIR / ".cache" / "huggingface"
@@ -44,7 +45,7 @@ KAGGLE_LLM_MODEL = (
     or os.getenv("COLAB_LLM_MODEL")
     or "Qwen/Qwen2.5-7B-Instruct"
 )
-LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "60.0"))
+LLM_TIMEOUT = max(120.0, float(os.getenv("LLM_TIMEOUT", "120.0")))
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.0"))
 
 # Threshold Gate Configuration
@@ -57,7 +58,7 @@ TOP_N_EVIDENCE = int(os.getenv("TOP_N_EVIDENCE", "5"))
 NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
 NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "qazwsxedc")
-NEO4J_DATABASE = os.getenv("NEO4J_DATABASE", "graphragv2")
+NEO4J_DATABASE = os.getenv("NEO4J_DATABASE", "neo4j")
 
 # Qdrant Settings
 QDRANT_PATH = str(VANILLA_DIR / os.getenv("QDRANT_PATH", "data/data1/qdrant_db"))

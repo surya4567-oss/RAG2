@@ -58,16 +58,22 @@ class QdrantManager:
         collections = [c.name for c in self.client.get_collections().collections]
 
         if self.collection_name not in collections:
+            sparse_name = self.config.sparse_vector_name
             logger.info(
                 f"Creating collection '{self.collection_name}' "
-                f"(dim={self.vector_dim}, distance=Cosine)"
+                f"(dim={self.vector_dim}, distance=Cosine, sparse='{sparse_name}')"
             )
             self.client.create_collection(
                 collection_name=self.collection_name,
-                vectors_config=models.VectorParams(
-                    size=self.vector_dim,
-                    distance=models.Distance.COSINE,
-                ),
+                vectors_config={
+                    "": models.VectorParams(
+                        size=self.vector_dim,
+                        distance=models.Distance.COSINE,
+                    )
+                },
+                sparse_vectors_config={
+                    sparse_name: models.SparseVectorParams()
+                },
             )
             self._create_payload_indexes()
             return True

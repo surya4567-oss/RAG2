@@ -241,3 +241,34 @@ def get_ragas_embeddings(config: Optional[RetrievalConfig] = None) -> BGERagasEm
     logger.info("Initializing BGERagasEmbeddingAdapter with shared BGE model...")
     _cached_ragas_emb = BGERagasEmbeddingAdapter()
     return _cached_ragas_emb
+
+
+def score_ragas_with_retry(metric: Any, sample: Any, max_retries: int = 3, base_delay: float = 5.0) -> float:
+    """Execute RAGAS single_turn_score with exponential backoff on transient 500/429/connection errors."""
+    import time
+
+    transient_signals = (
+        "500", "internal server error", "502", "bad gateway",
+        "503", "service unavailable", "504", "gateway timeout",
+        "429", "rate limit", "too many requests",
+        "timeout", "timed out", "connection", "ngrok", "reset by peer",
+    )
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            return float(metric.single_turn_score(sample))
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc).lower()
+            if attempt >= max_retries or not any(sig in msg for sig in transient_signals):
+                raise
+            delay = base_delay * (2 ** (attempt - 1))
+            logger.warning(
+                "RAGAS metric transient error (attempt %d/%d): %s. Retrying in %.1fs...",
+                attempt,
+                max_retries,
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+    raise last_exc  # pragma: no cover

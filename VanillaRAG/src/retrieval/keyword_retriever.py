@@ -65,16 +65,26 @@ class KeywordRetriever:
 
         for key, value in metadata_filters.items():
 
-            if key not in allowed_fields or value is None:
+            if value is None:
+                continue
+            if not getattr(self.config, "dynamic_mode", False) and key not in allowed_fields:
                 continue
 
             if isinstance(value, str) and not value.strip():
                 continue
 
             conditions.append(
-                models.FieldCondition(
-                    key=key,
-                    match=models.MatchValue(value=value),
+                models.Filter(
+                    should=[
+                        models.FieldCondition(
+                            key=key,
+                            match=models.MatchValue(value=value),
+                        ),
+                        models.FieldCondition(
+                            key=f"metadata.{key}",
+                            match=models.MatchValue(value=value),
+                        ),
+                    ]
                 )
             )
 
@@ -222,9 +232,17 @@ class KeywordRetriever:
         for rank, point in enumerate(points, start=1):
 
             payload = point.payload or {}
+            raw_meta = (
+                payload.get("metadata")
+                if isinstance(payload.get("metadata"), dict)
+                else payload
+            )
 
             chunk_id = str(
-                payload.get("chunk_id")
+                raw_meta.get("chunk_id")
+                or payload.get("chunk_id")
+                or raw_meta.get("document_id")
+                or raw_meta.get("record_id")
                 or payload.get("document_id")
                 or payload.get("record_id")
                 or point.id
@@ -253,7 +271,7 @@ class KeywordRetriever:
                 score=score,
                 original_rank=rank,
                 retrieval_route="keyword",
-                metadata=dict(payload),
+                metadata=dict(raw_meta),
                 dense_rank=None,
                 sparse_rank=rank,
                 rrf_score=None,

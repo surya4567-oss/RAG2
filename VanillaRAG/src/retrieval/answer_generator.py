@@ -2,6 +2,8 @@
 
 import json
 import re
+import time
+import urllib.request
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from langchain_core.messages import SystemMessage, HumanMessage
@@ -13,6 +15,7 @@ from src.retrieval.llm_factory import get_chat_llm
 from src.retrieval.prompts import (
     ANSWER_GENERATION_SYSTEM_PROMPT,
     ANSWER_GENERATION_USER_PROMPT,
+    GENERIC_ANSWER_SYSTEM_PROMPT,
 )
 from src.retrieval.schemas import (
     CandidateChunk,
@@ -56,6 +59,65 @@ class EvidenceGroundedAnswerGenerator:
             logger.warning("Answer Generator LLM could not be initialized.")
         return self._llm
 
+    def _is_transient_error(self, exc: Exception) -> bool:
+        msg = str(exc).lower()
+        transient_signals = (
+            "500", "internal server error", "502", "bad gateway",
+            "503", "service unavailable", "504", "gateway timeout",
+            "429", "rate limit", "too many requests",
+            "timeout", "timed out", "connection", "ngrok", "reset by peer",
+        )
+        return any(sig in msg for sig in transient_signals)
+
+    def _wait_for_remote_endpoint(self, max_wait_seconds: float = 30.0, poll_interval: float = 5.0) -> bool:
+        """Poll remote/Kaggle /models endpoint until it responds 200 OK or timeout."""
+        provider = self.config.get_provider(role="generator")
+        base_url = getattr(self.config, "colab_llm_base_url", "").rstrip("/")
+        if provider not in ("kaggle", "colab", "remote", "openai") or not base_url:
+            return True
+
+        models_url = f"{base_url}/models"
+        deadline = time.monotonic() + max_wait_seconds
+        headers = {"ngrok-skip-browser-warning": "true"}
+        api_key = getattr(self.config, "colab_llm_api_key", "")
+        if api_key and api_key != "EMPTY":
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        while time.monotonic() < deadline:
+            try:
+                req = urllib.request.Request(models_url, headers=headers, method="GET")
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    if 200 <= resp.status < 300:
+                        logger.info("Remote LLM endpoint reconnected (%s).", models_url)
+                        return True
+            except Exception:
+                pass
+            time.sleep(min(poll_interval, max(0.5, deadline - time.monotonic())))
+        return False
+
+    def _invoke_with_retry(self, llm: BaseChatModel, messages: List[Any], max_retries: int = 4, base_delay: float = 5.0):
+        """Invoke LLM with backoff and remote reconnection polling on 500/connection errors."""
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, max_retries + 1):
+            try:
+                return llm.invoke(messages)
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= max_retries or not self._is_transient_error(exc):
+                    raise
+                delay = base_delay * (2 ** (attempt - 1))
+                logger.warning(
+                    "LLM generation transient error (attempt %d/%d): %s. "
+                    "Waiting %.1fs / checking endpoint reconnection...",
+                    attempt,
+                    max_retries,
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
+                self._wait_for_remote_endpoint(max_wait_seconds=30.0, poll_interval=5.0)
+        raise last_exc  # pragma: no cover
+
     def _format_evidence_context(self, candidates: List[CandidateChunk]) -> str:
         """Format candidate chunks into structured text blocks with complete available metadata."""
         if not candidates:
@@ -90,49 +152,18 @@ class EvidenceGroundedAnswerGenerator:
                 f"SOURCE_FILE: {src_file}",
             ]
 
-            # Cross-referencing & relationship identifiers
-            if meta.get("defect_id"):
-                meta_lines.append(f"DEFECT_ID: {meta['defect_id']}")
-            if meta.get("execution_id"):
-                meta_lines.append(f"EXECUTION_ID: {meta['execution_id']}")
-            if meta.get("test_case_id"):
-                meta_lines.append(f"TEST_CASE_ID: {meta['test_case_id']}")
-            if meta.get("requirement_id"):
-                meta_lines.append(f"REQUIREMENT_ID: {meta['requirement_id']}")
-
-            # Assignment & role identifiers
-            if meta.get("assigned_to"):
-                meta_lines.append(f"ASSIGNED_TO: {meta['assigned_to']}")
-            if meta.get("developer"):
-                meta_lines.append(f"DEVELOPER: {meta['developer']}")
-            if meta.get("reported_by"):
-                meta_lines.append(f"REPORTED_BY: {meta['reported_by']}")
-            if meta.get("tester"):
-                meta_lines.append(f"TESTER: {meta['tester']}")
-            if meta.get("automation_framework"):
-                meta_lines.append(f"AUTOMATION_FRAMEWORK: {meta['automation_framework']}")
-
-            # Modality-specific attributes
-            if meta.get("screen_name"):
-                meta_lines.append(f"SCREEN_NAME: {meta['screen_name']}")
-            if meta.get("status"):
-                meta_lines.append(f"STATUS: {meta['status']}")
-            if meta.get("module"):
-                meta_lines.append(f"MODULE: {meta['module']}")
-            if meta.get("priority"):
-                meta_lines.append(f"PRIORITY: {meta['priority']}")
-            if meta.get("severity"):
-                meta_lines.append(f"SEVERITY: {meta['severity']}")
-            if meta.get("build_number"):
-                meta_lines.append(f"BUILD_NUMBER: {meta['build_number']}")
-            if meta.get("error_code"):
-                meta_lines.append(f"ERROR_CODE: {meta['error_code']}")
-            if meta.get("exception_type"):
-                meta_lines.append(f"EXCEPTION_TYPE: {meta['exception_type']}")
-            if meta.get("http_status"):
-                meta_lines.append(f"HTTP_STATUS: {meta['http_status']}")
-            if meta.get("has_error_message") is not None:
-                meta_lines.append(f"HAS_ERROR_MESSAGE: {meta['has_error_message']}")
+            # Include all clean dynamic metadata fields not already printed in the header
+            printed_keys = {
+                "chunk_id", "document_type", "record_id", "source_file",
+                "source_path", "source", "content_hash", "ingestion_timestamp",
+                "dataset_version", "schema_version", "parent_document_id",
+                "document_id", "page_content", "text", "inconsistency_reasons",
+            }
+            for k, v in meta.items():
+                if k in printed_keys or v is None or v == "":
+                    continue
+                if isinstance(v, (str, int, float, bool)):
+                    meta_lines.append(f"{k.upper()}: {v}")
 
             meta_lines.append(f"CONTENT:\n{c.text}\n")
             blocks.append("\n".join(meta_lines))
@@ -339,7 +370,7 @@ class EvidenceGroundedAnswerGenerator:
         if not candidates:
             return RetrievalResponse(
                 question=question,
-                answer="No relevant evidence chunks could be retrieved to answer this question.",
+                answer="Insufficient evidence in the provided dataset. No relevant evidence chunks could be retrieved.",
                 status=RetrievalStatus.INSUFFICIENT_EVIDENCE,
                 retrieval_route=retrieval_route,
                 evidence=[],
@@ -380,8 +411,18 @@ class EvidenceGroundedAnswerGenerator:
 
         # Case 3: Invoke active LLM with structured prompt
         context_str = self._format_evidence_context(candidates)
+        qa_types = {"test_case", "test_execution", "defect", "srs_section", "failure_log", "screenshot_evidence"}
+        has_qa_evidence = any(
+            (c.metadata or {}).get("document_type") in qa_types
+            for c in candidates
+        )
+        sys_prompt = (
+            ANSWER_GENERATION_SYSTEM_PROMPT
+            if (has_qa_evidence or not getattr(self.config, "dynamic_mode", False))
+            else GENERIC_ANSWER_SYSTEM_PROMPT
+        )
         messages = [
-            SystemMessage(content=ANSWER_GENERATION_SYSTEM_PROMPT),
+            SystemMessage(content=sys_prompt),
             HumanMessage(
                 content=ANSWER_GENERATION_USER_PROMPT.format(
                     question=question,
@@ -393,7 +434,7 @@ class EvidenceGroundedAnswerGenerator:
         ]
 
         try:
-            response = llm.invoke(messages)
+            response = self._invoke_with_retry(llm, messages)
             raw_text = response.content if hasattr(response, "content") else str(response)
             data = json.loads(raw_text)
 
@@ -405,6 +446,15 @@ class EvidenceGroundedAnswerGenerator:
                 status = RetrievalStatus(status_str)
             else:
                 status = RetrievalStatus.ANSWERED
+
+            limitations = data.get("limitations") or []
+            if not isinstance(limitations, list):
+                limitations = [str(limitations)]
+
+            if status == RetrievalStatus.INSUFFICIENT_EVIDENCE:
+                if answer_text and answer_text.lower() != "insufficient evidence in the provided dataset.":
+                    limitations = [answer_text] + [str(x) for x in limitations if str(x) != answer_text]
+                answer_text = "Insufficient evidence in the provided dataset."
 
             # Validate citations against actual candidates and factual support
             raw_evidence = data.get("evidence") or []
@@ -430,10 +480,6 @@ class EvidenceGroundedAnswerGenerator:
                         support_confidence=0.8,
                     )
                 ]
-
-            limitations = data.get("limitations") or []
-            if not isinstance(limitations, list):
-                limitations = [str(limitations)]
 
             return RetrievalResponse(
                 question=question,

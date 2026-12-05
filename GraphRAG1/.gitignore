@@ -1,0 +1,30 @@
+# Credentials
+.env
+.env.*
+!.env.example
+
+# Python environment and cache
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Dataset and evaluation
+dataset/
+evaluation/
+gold_set*.xlsx
+
+# Generated graph storage
+rag_storage/
+processed/
+backups/
+
+# Models
+models/
+*.pth
+*.safetensors
+
+# Temporary files
+*.log
+*.tmp

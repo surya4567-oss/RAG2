@@ -102,7 +102,36 @@ class RetrievalConfig:
         default_factory=lambda: os.getenv("QDRANT_COLLECTION", "qa_knowledge")
     )
     sparse_collection: str = field(
-        default_factory=lambda: os.getenv("QDRANT_SPARSE_COLLECTION", "qa_knowledge_sparse")
+        default_factory=lambda: os.getenv(
+            "QDRANT_SPARSE_COLLECTION",
+            os.getenv("QDRANT_COLLECTION", "qa_knowledge"),
+        )
+    )
+    dynamic_mode: bool = field(
+        default_factory=lambda: os.getenv("RETRIEVAL_DYNAMIC_MODE", "true").lower()
+        in ("true", "1", "yes")
+    )
+    enable_query_decomposition: bool = field(
+        default_factory=lambda: os.getenv("ENABLE_QUERY_DECOMPOSITION", "true").lower()
+        in ("true", "1", "yes")
+    )
+    enable_rag_fusion: bool = field(
+        default_factory=lambda: os.getenv("ENABLE_RAG_FUSION", "true").lower()
+        in ("true", "1", "yes")
+    )
+    rag_fusion_num_queries: int = field(
+        default_factory=lambda: int(os.getenv("RAG_FUSION_NUM_QUERIES", "3"))
+    )
+    enable_filter_relaxation: bool = field(
+        default_factory=lambda: os.getenv("ENABLE_FILTER_RELAXATION", "true").lower()
+        in ("true", "1", "yes")
+    )
+    enable_retrieval_evaluator: bool = field(
+        default_factory=lambda: os.getenv("ENABLE_RETRIEVAL_EVALUATOR", "true").lower()
+        in ("true", "1", "yes")
+    )
+    reranker_min_score: float = field(
+        default_factory=lambda: float(os.getenv("RERANKER_MIN_SCORE", "-2.5"))
     )
 
     @property

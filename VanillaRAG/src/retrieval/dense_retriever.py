@@ -65,13 +65,22 @@ class DenseRetriever:
             if value is None:
                 continue
 
-            if key not in self.config.allowed_filter_fields:
+            if not getattr(self.config, "dynamic_mode", False) and key not in self.config.allowed_filter_fields:
                 continue
 
+            # Support both flat payloads and LangChain QdrantVectorStore nested metadata.<key>
             conditions.append(
-                models.FieldCondition(
-                    key=key,
-                    match=models.MatchValue(value=value),
+                models.Filter(
+                    should=[
+                        models.FieldCondition(
+                            key=key,
+                            match=models.MatchValue(value=value),
+                        ),
+                        models.FieldCondition(
+                            key=f"metadata.{key}",
+                            match=models.MatchValue(value=value),
+                        ),
+                    ]
                 )
             )
 
@@ -103,6 +112,8 @@ class DenseRetriever:
                 and embedder._model is not None
             ):
                 query_vector = embedder._model.embed_query(query)
+            elif hasattr(embedder, "embed_query"):
+                query_vector = embedder.embed_query(query)
             else:
                 embedder._load_model()
                 query_vector = embedder._model.embed_query(query)
@@ -150,9 +161,18 @@ class DenseRetriever:
         for rank, point in enumerate(points, start=1):
 
             payload = point.payload or {}
+            raw_meta = (
+                payload.get("metadata")
+                if isinstance(payload.get("metadata"), dict)
+                else payload
+            )
 
             chunk_id = str(
-                payload.get("chunk_id") or point.id
+                raw_meta.get("chunk_id")
+                or payload.get("chunk_id")
+                or raw_meta.get("document_id")
+                or raw_meta.get("record_id")
+                or point.id
             )
 
             text = str(
@@ -171,7 +191,7 @@ class DenseRetriever:
                 ),
                 original_rank=rank,
                 retrieval_route="dense",
-                metadata=dict(payload),
+                metadata=dict(raw_meta),
                 dense_rank=rank,
                 sparse_rank=None,
                 rrf_score=None,

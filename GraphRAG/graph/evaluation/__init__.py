@@ -1,3 +1,0 @@
-"""
-GraphRAG Evaluation Framework package.
-"""
