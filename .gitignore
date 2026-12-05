@@ -49,3 +49,6 @@ scratch_*.py
 *.swp
 .DS_Store
 Thumbs.db
+
+r??ag_storage/
+rag_storage/
