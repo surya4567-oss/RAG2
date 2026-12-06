@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 from qdrant_client import QdrantClient
 
 from src.ingestion.logging_config import logger
+from src.observability.tracer import start_query_trace
 from src.retrieval.answer_generator import EvidenceGroundedAnswerGenerator
 from src.retrieval.config import RetrievalConfig, default_retrieval_config
 from src.retrieval.controller import QueryAdaptiveRetrievalController
@@ -92,6 +93,25 @@ class AdvancedRetrievalPipeline:
 
         if not clean_question:
             raise ValueError("question must not be empty")
+
+        with start_query_trace(clean_question) as obs_collector:
+            return self._run_traced(
+                clean_question=clean_question,
+                override_strategy=override_strategy,
+                override_filters=override_filters,
+                total_start=total_start,
+                obs_collector=obs_collector,
+            )
+
+    def _run_traced(
+        self,
+        *,
+        clean_question: str,
+        override_strategy: Optional[RetrievalRoute],
+        override_filters: Optional[Dict[str, Any]],
+        total_start: float,
+        obs_collector: Any,
+    ) -> RetrievalResponse:
 
         logger.info("=" * 80)
         logger.info("PROCESSING RETRIEVAL QUERY: %s", clean_question)
@@ -209,6 +229,19 @@ class AdvancedRetrievalPipeline:
         response.metadata.setdefault("expanded_candidates_count", 0)
         response.metadata.setdefault("deduplicated_candidates_count", 0)
         response.metadata.setdefault("final_evidence_count", len(evidence_chunks))
+        if obs_collector is not None:
+            response.metadata["trace_id"] = obs_collector.trace_id
+            response.metadata["observability"] = {
+                "trace_id": obs_collector.trace_id,
+                "stages": [s.to_dict() for s in obs_collector.stages],
+                "llm_calls": list(obs_collector.llm_calls),
+                "token_calls": [u.to_dict() for u in obs_collector.token_usages],
+                "resources": {
+                    "local": obs_collector.resources,
+                    "remote_kaggle": obs_collector.remote_resources,
+                },
+                "errors": [e.to_dict() for e in obs_collector.errors],
+            }
 
         logger.info(
             "Generation: status=%s evidence=%d total=%.3fs",

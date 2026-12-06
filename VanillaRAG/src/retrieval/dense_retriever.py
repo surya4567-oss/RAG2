@@ -8,6 +8,7 @@ from qdrant_client.http import models
 
 from src.ingestion.embeddings import LocalBGEEmbeddings
 from src.ingestion.logging_config import logger
+from src.observability.tracer import trace_stage
 from src.retrieval.config import RetrievalConfig, default_retrieval_config
 from src.retrieval.schemas import CandidateChunk
 
@@ -58,36 +59,42 @@ class DenseRetriever:
         if not metadata_filters:
             return None
 
-        conditions = []
+        with trace_stage(
+            "metadata_filtering",
+            attributes={"retriever": "dense", "filter_keys": ",".join(sorted(metadata_filters.keys()))},
+        ) as span_rec:
+            conditions = []
 
-        for key, value in metadata_filters.items():
+            for key, value in metadata_filters.items():
 
-            if value is None:
-                continue
+                if value is None:
+                    continue
 
-            if not getattr(self.config, "dynamic_mode", False) and key not in self.config.allowed_filter_fields:
-                continue
+                if not getattr(self.config, "dynamic_mode", False) and key not in self.config.allowed_filter_fields:
+                    continue
 
-            # Support both flat payloads and LangChain QdrantVectorStore nested metadata.<key>
-            conditions.append(
-                models.Filter(
-                    should=[
-                        models.FieldCondition(
-                            key=key,
-                            match=models.MatchValue(value=value),
-                        ),
-                        models.FieldCondition(
-                            key=f"metadata.{key}",
-                            match=models.MatchValue(value=value),
-                        ),
-                    ]
+                # Support both flat payloads and LangChain QdrantVectorStore nested metadata.<key>
+                conditions.append(
+                    models.Filter(
+                        should=[
+                            models.FieldCondition(
+                                key=key,
+                                match=models.MatchValue(value=value),
+                            ),
+                            models.FieldCondition(
+                                key=f"metadata.{key}",
+                                match=models.MatchValue(value=value),
+                            ),
+                        ]
+                    )
                 )
-            )
 
-        if not conditions:
-            return None
+            if span_rec is not None:
+                span_rec.attributes["condition_count"] = len(conditions)
+            if not conditions:
+                return None
 
-        return models.Filter(must=conditions)
+            return models.Filter(must=conditions)
 
     def retrieve(
         self,
@@ -102,58 +109,65 @@ class DenseRetriever:
         if not query or not query.strip():
             return []
 
-        client = self._get_client()
-        embedder = self._get_embedder()
+        with trace_stage(
+            "dense_retrieval",
+            attributes={"collection": self.config.dense_collection, "top_k": limit},
+            as_type="retriever",
+        ) as span_rec:
+            client = self._get_client()
+            embedder = self._get_embedder()
 
-        try:
-            # Generate query embedding.
-            if (
-                hasattr(embedder, "_model")
-                and embedder._model is not None
-            ):
-                query_vector = embedder._model.embed_query(query)
-            elif hasattr(embedder, "embed_query"):
-                query_vector = embedder.embed_query(query)
-            else:
-                embedder._load_model()
-                query_vector = embedder._model.embed_query(query)
+            try:
+                # Generate query embedding.
+                if (
+                    hasattr(embedder, "_model")
+                    and embedder._model is not None
+                ):
+                    query_vector = embedder._model.embed_query(query)
+                elif hasattr(embedder, "embed_query"):
+                    query_vector = embedder.embed_query(query)
+                else:
+                    embedder._load_model()
+                    query_vector = embedder._model.embed_query(query)
 
-            # Build metadata filter.
-            qdrant_filter = self._build_filter(filters)
+                # Build metadata filter.
+                qdrant_filter = self._build_filter(filters)
 
-            # Check whether the collection exists once per client session
-            if not getattr(self, "_collection_verified", False):
-                collections = [
-                    collection.name
-                    for collection in client.get_collections().collections
-                ]
+                # Check whether the collection exists once per client session
+                if not getattr(self, "_collection_verified", False):
+                    collections = [
+                        collection.name
+                        for collection in client.get_collections().collections
+                    ]
 
-                if self.config.dense_collection not in collections:
-                    raise ValueError(
-                        f"Dense collection "
-                        f"'{self.config.dense_collection}' not found. "
-                        f"Available collections: {collections}"
-                    )
-                self._collection_verified = True
+                    if self.config.dense_collection not in collections:
+                        raise ValueError(
+                            f"Dense collection "
+                            f"'{self.config.dense_collection}' not found. "
+                            f"Available collections: {collections}"
+                        )
+                    self._collection_verified = True
 
-            # Execute dense vector search using the modern Qdrant API.
-            response = client.query_points(
-                collection_name=self.config.dense_collection,
-                query=query_vector,
-                limit=limit,
-                query_filter=qdrant_filter,
-                with_payload=True,
-                with_vectors=False,
-            )
+                # Execute dense vector search using the modern Qdrant API.
+                response = client.query_points(
+                    collection_name=self.config.dense_collection,
+                    query=query_vector,
+                    limit=limit,
+                    query_filter=qdrant_filter,
+                    with_payload=True,
+                    with_vectors=False,
+                )
 
-            points = response.points
+                points = response.points
+                if span_rec is not None:
+                    span_rec.attributes["returned_count"] = len(points)
 
-        except Exception as e:
-            logger.error(
-                f"Dense retrieval failed on collection "
-                f"'{self.config.dense_collection}': {e}"
-            )
-            raise
+            except Exception as e:
+                logger.error(
+                    f"Dense retrieval failed on collection "
+                    f"'{self.config.dense_collection}': {e}"
+                )
+                raise
 
         # Convert Qdrant results into CandidateChunk objects.
         candidates: List[CandidateChunk] = []

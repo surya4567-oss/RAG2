@@ -12,6 +12,8 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from src.ingestion.logging_config import logger
+from src.observability.llm_monitor import monitored_llm_invoke
+from src.observability.tracer import trace_stage
 from src.retrieval.config import RetrievalConfig, default_retrieval_config
 from src.retrieval.llm_factory import get_chat_llm
 from src.retrieval.prompts import ROUTER_SYSTEM_PROMPT, ROUTER_USER_PROMPT
@@ -466,6 +468,15 @@ class LLMQueryRouter:
 
     def route(self, question: str) -> RouterOutput:
         """Classify query intent, extract entities, validate schema filters, and select strategy."""
+        with trace_stage("query_processing", as_type="agent") as span_rec:
+            result = self._route_impl(question)
+            if span_rec is not None:
+                span_rec.attributes["strategy"] = result.strategy.value
+                span_rec.attributes["routing_source"] = result.routing_source
+                span_rec.attributes["filters_count"] = len(result.validated_filters or {})
+            return result
+
+    def _route_impl(self, question: str) -> RouterOutput:
         clean_q = question.strip()
         if not clean_q:
             return RouterOutput(
@@ -552,7 +563,14 @@ class LLMQueryRouter:
 
         for attempt in range(max_retries):
             try:
-                response = llm.invoke(messages)
+                response = monitored_llm_invoke(
+                    lambda: llm.invoke(messages),
+                    role="router",
+                    model_name=self.config.get_model_name(role="router"),
+                    provider=self.config.get_provider(role="router"),
+                    messages=messages,
+                    llm_obj=llm,
+                )
                 raw_content = response.content if hasattr(response, "content") else str(response)
                 break
             except Exception as exc:

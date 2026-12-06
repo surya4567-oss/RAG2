@@ -10,6 +10,9 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from src.ingestion.logging_config import logger
+from src.observability.llm_monitor import monitored_llm_invoke
+from src.observability.tokens import get_token_tracker
+from src.observability.tracer import trace_stage
 from src.retrieval.config import RetrievalConfig, default_retrieval_config
 from src.retrieval.llm_factory import get_chat_llm
 from src.retrieval.prompts import (
@@ -95,12 +98,27 @@ class EvidenceGroundedAnswerGenerator:
             time.sleep(min(poll_interval, max(0.5, deadline - time.monotonic())))
         return False
 
-    def _invoke_with_retry(self, llm: BaseChatModel, messages: List[Any], max_retries: int = 4, base_delay: float = 5.0):
+    def _invoke_with_retry(
+        self,
+        llm: BaseChatModel,
+        messages: List[Any],
+        max_retries: int = 4,
+        base_delay: float = 5.0,
+        context_text: str = "",
+    ):
         """Invoke LLM with backoff and remote reconnection polling on 500/connection errors."""
         last_exc: Optional[Exception] = None
         for attempt in range(1, max_retries + 1):
             try:
-                return llm.invoke(messages)
+                return monitored_llm_invoke(
+                    lambda: llm.invoke(messages),
+                    role="generator",
+                    model_name=self.config.get_model_name(role="generator"),
+                    provider=self.config.get_provider(role="generator"),
+                    messages=messages,
+                    context_text=context_text,
+                    llm_obj=llm,
+                )
             except Exception as exc:
                 last_exc = exc
                 if attempt >= max_retries or not self._is_transient_error(exc):
@@ -120,55 +138,62 @@ class EvidenceGroundedAnswerGenerator:
 
     def _format_evidence_context(self, candidates: List[CandidateChunk]) -> str:
         """Format candidate chunks into structured text blocks with complete available metadata."""
-        if not candidates:
-            return "No evidence chunks retrieved."
+        with trace_stage("context_construction", attributes={"candidate_count": len(candidates)}) as span_rec:
+            if not candidates:
+                return "No evidence chunks retrieved."
 
-        blocks = []
-        for i, c in enumerate(candidates, start=1):
-            meta = c.metadata or {}
-            doc_type = meta.get("document_type", "unknown")
-            rec_id = (
-                meta.get("record_id")
-                or meta.get("test_case_id")
-                or meta.get("defect_id")
-                or meta.get("execution_id")
-                or "N/A"
-            )
-            src_file = (
-                meta.get("source_file")
-                or meta.get("screenshot_file")
-                or meta.get("log_file")
-                or meta.get("source_path")
-                or meta.get("source")
-                or "N/A"
-            )
+            blocks = []
+            for i, c in enumerate(candidates, start=1):
+                meta = c.metadata or {}
+                doc_type = meta.get("document_type", "unknown")
+                rec_id = (
+                    meta.get("record_id")
+                    or meta.get("test_case_id")
+                    or meta.get("defect_id")
+                    or meta.get("execution_id")
+                    or "N/A"
+                )
+                src_file = (
+                    meta.get("source_file")
+                    or meta.get("screenshot_file")
+                    or meta.get("log_file")
+                    or meta.get("source_path")
+                    or meta.get("source")
+                    or "N/A"
+                )
 
-            # Construct structured header with reference index and verified metadata
-            meta_lines = [
-                f"--- EVIDENCE CHUNK {i} (REFERENCE: CHUNK_{i}) ---",
-                f"CHUNK_ID: {c.chunk_id}",
-                f"DOCUMENT_TYPE: {doc_type}",
-                f"RECORD_ID: {rec_id}",
-                f"SOURCE_FILE: {src_file}",
-            ]
+                # Construct structured header with reference index and verified metadata
+                meta_lines = [
+                    f"--- EVIDENCE CHUNK {i} (REFERENCE: CHUNK_{i}) ---",
+                    f"CHUNK_ID: {c.chunk_id}",
+                    f"DOCUMENT_TYPE: {doc_type}",
+                    f"RECORD_ID: {rec_id}",
+                    f"SOURCE_FILE: {src_file}",
+                ]
 
-            # Include all clean dynamic metadata fields not already printed in the header
-            printed_keys = {
-                "chunk_id", "document_type", "record_id", "source_file",
-                "source_path", "source", "content_hash", "ingestion_timestamp",
-                "dataset_version", "schema_version", "parent_document_id",
-                "document_id", "page_content", "text", "inconsistency_reasons",
-            }
-            for k, v in meta.items():
-                if k in printed_keys or v is None or v == "":
-                    continue
-                if isinstance(v, (str, int, float, bool)):
-                    meta_lines.append(f"{k.upper()}: {v}")
+                # Include all clean dynamic metadata fields not already printed in the header
+                printed_keys = {
+                    "chunk_id", "document_type", "record_id", "source_file",
+                    "source_path", "source", "content_hash", "ingestion_timestamp",
+                    "dataset_version", "schema_version", "parent_document_id",
+                    "document_id", "page_content", "text", "inconsistency_reasons",
+                }
+                for k, v in meta.items():
+                    if k in printed_keys or v is None or v == "":
+                        continue
+                    if isinstance(v, (str, int, float, bool)):
+                        meta_lines.append(f"{k.upper()}: {v}")
 
-            meta_lines.append(f"CONTENT:\n{c.text}\n")
-            blocks.append("\n".join(meta_lines))
+                meta_lines.append(f"CONTENT:\n{c.text}\n")
+                blocks.append("\n".join(meta_lines))
 
-        return "\n".join(blocks)
+            result = "\n".join(blocks)
+            if span_rec is not None:
+                span_rec.attributes["context_chars"] = len(result)
+                span_rec.attributes["context_tokens"] = get_token_tracker().count_tokens(
+                    result, self.config.get_model_name(role="generator")
+                )
+            return result
 
     def _resolve_citation_chunk(
         self,
@@ -434,67 +459,77 @@ class EvidenceGroundedAnswerGenerator:
         ]
 
         try:
-            response = self._invoke_with_retry(llm, messages)
-            raw_text = response.content if hasattr(response, "content") else str(response)
-            data = json.loads(raw_text)
-
-            answer_text = str(data.get("answer") or "").strip()
-
-            # Map status safely
-            status_str = str(data.get("status", "answered")).lower().strip()
-            if status_str in ("answered", "insufficient_evidence", "conflicting_evidence"):
-                status = RetrievalStatus(status_str)
-            else:
-                status = RetrievalStatus.ANSWERED
-
-            limitations = data.get("limitations") or []
-            if not isinstance(limitations, list):
-                limitations = [str(limitations)]
-
-            if status == RetrievalStatus.INSUFFICIENT_EVIDENCE:
-                if answer_text and answer_text.lower() != "insufficient evidence in the provided dataset.":
-                    limitations = [answer_text] + [str(x) for x in limitations if str(x) != answer_text]
-                answer_text = "Insufficient evidence in the provided dataset."
-
-            # Validate citations against actual candidates and factual support
-            raw_evidence = data.get("evidence") or []
-            validated_evidence = self._validate_evidence_citations(
-                raw_evidence=raw_evidence,
-                valid_chunk_map=valid_chunk_map,
-                candidates=candidates,
-                answer_text=answer_text,
-            )
-
-            # Fallback citation if model formulated an answer but omitted citations
-            if not validated_evidence and candidates and status == RetrievalStatus.ANSWERED:
-                top_c = candidates[0]
-                top_m = top_c.metadata or {}
-                validated_evidence = [
-                    Evidence(
-                        chunk_id=top_c.chunk_id,
-                        document_type=str(top_m.get("document_type", "")),
-                        source_file=str(top_m.get("source_file", "")),
-                        record_id=str(top_m.get("record_id") or top_m.get("test_case_id") or ""),
-                        supporting_text=top_c.text[:250],
-                        is_supported=True,
-                        support_confidence=0.8,
-                    )
-                ]
-
-            return RetrievalResponse(
-                question=question,
-                answer=answer_text or "No answer could be formulated from evidence.",
-                status=status,
-                retrieval_route=retrieval_route,
-                evidence=validated_evidence,
-                limitations=limitations,
-                metadata={
+            with trace_stage(
+                "llm_generation",
+                attributes={
                     "model": self.config.get_model_name(role="generator"),
                     "provider": self.config.get_provider(role="generator"),
-                    "retrieved_candidates_count": len(candidates),
-                    "evidence_citations_count": len(validated_evidence),
                 },
-            )
+                as_type="generation",
+            ):
+                response = self._invoke_with_retry(llm, messages, context_text=context_str)
+
+            with trace_stage("response_processing", attributes={"candidates_count": len(candidates)}):
+                raw_text = response.content if hasattr(response, "content") else str(response)
+                data = json.loads(raw_text)
+
+                answer_text = str(data.get("answer") or "").strip()
+
+                # Map status safely
+                status_str = str(data.get("status", "answered")).lower().strip()
+                if status_str in ("answered", "insufficient_evidence", "conflicting_evidence"):
+                    status = RetrievalStatus(status_str)
+                else:
+                    status = RetrievalStatus.ANSWERED
+
+                limitations = data.get("limitations") or []
+                if not isinstance(limitations, list):
+                    limitations = [str(limitations)]
+
+                if status == RetrievalStatus.INSUFFICIENT_EVIDENCE:
+                    if answer_text and answer_text.lower() != "insufficient evidence in the provided dataset.":
+                        limitations = [answer_text] + [str(x) for x in limitations if str(x) != answer_text]
+                    answer_text = "Insufficient evidence in the provided dataset."
+
+                # Validate citations against actual candidates and factual support
+                raw_evidence = data.get("evidence") or []
+                validated_evidence = self._validate_evidence_citations(
+                    raw_evidence=raw_evidence,
+                    valid_chunk_map=valid_chunk_map,
+                    candidates=candidates,
+                    answer_text=answer_text,
+                )
+
+                # Fallback citation if model formulated an answer but omitted citations
+                if not validated_evidence and candidates and status == RetrievalStatus.ANSWERED:
+                    top_c = candidates[0]
+                    top_m = top_c.metadata or {}
+                    validated_evidence = [
+                        Evidence(
+                            chunk_id=top_c.chunk_id,
+                            document_type=str(top_m.get("document_type", "")),
+                            source_file=str(top_m.get("source_file", "")),
+                            record_id=str(top_m.get("record_id") or top_m.get("test_case_id") or ""),
+                            supporting_text=top_c.text[:250],
+                            is_supported=True,
+                            support_confidence=0.8,
+                        )
+                    ]
+
+                return RetrievalResponse(
+                    question=question,
+                    answer=answer_text or "No answer could be formulated from evidence.",
+                    status=status,
+                    retrieval_route=retrieval_route,
+                    evidence=validated_evidence,
+                    limitations=limitations,
+                    metadata={
+                        "model": self.config.get_model_name(role="generator"),
+                        "provider": self.config.get_provider(role="generator"),
+                        "retrieved_candidates_count": len(candidates),
+                        "evidence_citations_count": len(validated_evidence),
+                    },
+                )
 
         except Exception as e:
             # Case 4: LLM Generation failure (429, timeout, parse error) -> GENERATION_FAILED

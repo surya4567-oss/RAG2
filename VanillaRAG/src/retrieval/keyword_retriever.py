@@ -8,6 +8,7 @@ from qdrant_client.http import models
 
 from src.ingestion.logging_config import logger
 from src.ingestion.sparse_embeddings import LocalBM25SparseEmbeddings
+from src.observability.tracer import trace_stage
 from src.retrieval.config import RetrievalConfig, default_retrieval_config
 from src.retrieval.schemas import CandidateChunk
 
@@ -60,38 +61,44 @@ class KeywordRetriever:
         if not metadata_filters:
             return None
 
-        allowed_fields = set(self.config.allowed_filter_fields)
-        conditions = []
+        with trace_stage(
+            "metadata_filtering",
+            attributes={"retriever": "sparse", "filter_keys": ",".join(sorted(metadata_filters.keys()))},
+        ) as span_rec:
+            allowed_fields = set(self.config.allowed_filter_fields)
+            conditions = []
 
-        for key, value in metadata_filters.items():
+            for key, value in metadata_filters.items():
 
-            if value is None:
-                continue
-            if not getattr(self.config, "dynamic_mode", False) and key not in allowed_fields:
-                continue
+                if value is None:
+                    continue
+                if not getattr(self.config, "dynamic_mode", False) and key not in allowed_fields:
+                    continue
 
-            if isinstance(value, str) and not value.strip():
-                continue
+                if isinstance(value, str) and not value.strip():
+                    continue
 
-            conditions.append(
-                models.Filter(
-                    should=[
-                        models.FieldCondition(
-                            key=key,
-                            match=models.MatchValue(value=value),
-                        ),
-                        models.FieldCondition(
-                            key=f"metadata.{key}",
-                            match=models.MatchValue(value=value),
-                        ),
-                    ]
+                conditions.append(
+                    models.Filter(
+                        should=[
+                            models.FieldCondition(
+                                key=key,
+                                match=models.MatchValue(value=value),
+                            ),
+                            models.FieldCondition(
+                                key=f"metadata.{key}",
+                                match=models.MatchValue(value=value),
+                            ),
+                        ]
+                    )
                 )
-            )
 
-        if not conditions:
-            return None
+            if span_rec is not None:
+                span_rec.attributes["condition_count"] = len(conditions)
+            if not conditions:
+                return None
 
-        return models.Filter(must=conditions)
+            return models.Filter(must=conditions)
 
     def _check_collection(self, client: QdrantClient) -> None:
         """Verify sparse collection and named vector configuration."""
@@ -174,57 +181,70 @@ class KeywordRetriever:
 
         limit = top_k or self.config.sparse_top_k
 
-        client = self._get_client()
-        embedder = self._get_sparse_embedder()
+        with trace_stage(
+            "sparse_retrieval",
+            attributes={"collection": self.config.sparse_collection, "top_k": limit},
+            as_type="retriever",
+        ) as span_rec:
+            client = self._get_client()
+            embedder = self._get_sparse_embedder()
 
-        try:
-            # Verify collection before executing retrieval.
-            self._check_collection(client)
+            try:
+                # Verify collection before executing retrieval.
+                self._check_collection(client)
 
-            # Generate sparse query embedding.
-            sparse_result = embedder.embed_query(query)
+                # Generate sparse query embedding.
+                sparse_result = embedder.embed_query(query)
 
-            if not sparse_result.indices:
-                logger.warning(
-                    "Sparse embedder returned no tokens "
-                    "for query: %r",
-                    query,
+                if not sparse_result.indices:
+                    logger.warning(
+                        "Sparse embedder returned no tokens "
+                        "for query: %r",
+                        query,
+                    )
+                    return []
+
+                sparse_vector = models.SparseVector(
+                    indices=sparse_result.indices,
+                    values=sparse_result.values,
+                )
+
+                # Build metadata filter.
+                query_filter = self._build_filter(filters)
+
+                logger.info(
+                    "Starting sparse retrieval: collection=%s, "
+                    "vector=%s, top_k=%s, filters=%s",
+                    self.config.sparse_collection,
+                    self.config.sparse_vector_name,
+                    limit,
+                    filters,
+                )
+
+                # Execute sparse retrieval.
+                points = self._search(
+                    client=client,
+                    query_vector=sparse_vector,
+                    limit=limit,
+                    query_filter=query_filter,
+                )
+                if span_rec is not None:
+                    span_rec.attributes["returned_count"] = len(points)
+
+            except Exception as exc:
+                from src.observability.errors import record_error
+                from src.observability.tracer import get_trace_collector
+
+                col = get_trace_collector()
+                if col is not None:
+                    record_error(exc, trace_id=col.trace_id, stage="sparse_retrieval", collector=col)
+                logger.exception(
+                    "Sparse retrieval failed for collection '%s' "
+                    "using vector '%s'.",
+                    self.config.sparse_collection,
+                    self.config.sparse_vector_name,
                 )
                 return []
-
-            sparse_vector = models.SparseVector(
-                indices=sparse_result.indices,
-                values=sparse_result.values,
-            )
-
-            # Build metadata filter.
-            query_filter = self._build_filter(filters)
-
-            logger.info(
-                "Starting sparse retrieval: collection=%s, "
-                "vector=%s, top_k=%s, filters=%s",
-                self.config.sparse_collection,
-                self.config.sparse_vector_name,
-                limit,
-                filters,
-            )
-
-            # Execute sparse retrieval.
-            points = self._search(
-                client=client,
-                query_vector=sparse_vector,
-                limit=limit,
-                query_filter=query_filter,
-            )
-
-        except Exception:
-            logger.exception(
-                "Sparse retrieval failed for collection '%s' "
-                "using vector '%s'.",
-                self.config.sparse_collection,
-                self.config.sparse_vector_name,
-            )
-            return []
 
         # Convert Qdrant results into CandidateChunk objects.
         candidates: List[CandidateChunk] = []

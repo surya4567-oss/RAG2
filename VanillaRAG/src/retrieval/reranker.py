@@ -10,6 +10,7 @@ import torch
 os.environ.setdefault("HF_HOME", str(Path(__file__).parent.parent.parent / ".cache" / "huggingface"))
 
 from src.ingestion.logging_config import logger
+from src.observability.tracer import trace_stage
 from src.retrieval.config import RetrievalConfig, default_retrieval_config
 from src.retrieval.schemas import CandidateChunk
 
@@ -71,43 +72,57 @@ class LocalCrossEncoderReranker:
         # Bound candidates to reranker_top_k limit (default 50)
         pool = candidates[: self.config.reranker_top_k]
 
-        try:
-            model = self._load_model()
-            pairs = [[query, c.text] for c in pool]
+        with trace_stage(
+            "reranking",
+            attributes={"model": self.model_name, "input_count": len(pool), "top_k": final_k},
+        ) as span_rec:
+            try:
+                model = self._load_model()
+                pairs = [[query, c.text] for c in pool]
 
-            # CrossEncoder predicts raw relevance logits
-            raw_scores = model.predict(
-                pairs,
-                batch_size=self.batch_size,
-                show_progress_bar=False,
-            )
-
-            # Attach rerank score and preserve original scores
-            reranked_pool: List[CandidateChunk] = []
-            for candidate, score in zip(pool, raw_scores):
-                updated_chunk = CandidateChunk(
-                    chunk_id=candidate.chunk_id,
-                    text=candidate.text,
-                    score=float(score),  # New primary score is rerank score
-                    original_rank=candidate.original_rank,
-                    retrieval_route=candidate.retrieval_route,
-                    metadata=dict(candidate.metadata),
-                    dense_rank=candidate.dense_rank,
-                    sparse_rank=candidate.sparse_rank,
-                    rrf_score=candidate.rrf_score,
-                    rerank_score=round(float(score), 6),
+                # CrossEncoder predicts raw relevance logits
+                raw_scores = model.predict(
+                    pairs,
+                    batch_size=self.batch_size,
+                    show_progress_bar=False,
                 )
-                reranked_pool.append(updated_chunk)
 
-            # Sort descending by rerank_score
-            reranked_pool.sort(key=lambda x: x.rerank_score or -999.0, reverse=True)
+                # Attach rerank score and preserve original scores
+                reranked_pool: List[CandidateChunk] = []
+                for candidate, score in zip(pool, raw_scores):
+                    updated_chunk = CandidateChunk(
+                        chunk_id=candidate.chunk_id,
+                        text=candidate.text,
+                        score=float(score),  # New primary score is rerank score
+                        original_rank=candidate.original_rank,
+                        retrieval_route=candidate.retrieval_route,
+                        metadata=dict(candidate.metadata),
+                        dense_rank=candidate.dense_rank,
+                        sparse_rank=candidate.sparse_rank,
+                        rrf_score=candidate.rrf_score,
+                        rerank_score=round(float(score), 6),
+                    )
+                    reranked_pool.append(updated_chunk)
 
-            logger.info(
-                f"Reranked {len(pool)} candidates -> selected top {min(final_k, len(reranked_pool))} "
-                f"evidence chunks (top score: {reranked_pool[0].rerank_score if reranked_pool else 'N/A'})"
-            )
-            return reranked_pool[:final_k]
+                # Sort descending by rerank_score
+                reranked_pool.sort(key=lambda x: x.rerank_score or -999.0, reverse=True)
+                result = reranked_pool[:final_k]
+                if span_rec is not None:
+                    span_rec.attributes["output_count"] = len(result)
+                    span_rec.attributes["top_score"] = result[0].rerank_score if result else None
 
-        except Exception as e:
-            logger.error(f"CrossEncoder reranking failed: {e}. Falling back to pre-rerank candidate ordering.")
-            return pool[:final_k]
+                logger.info(
+                    f"Reranked {len(pool)} candidates -> selected top {len(result)} "
+                    f"evidence chunks (top score: {reranked_pool[0].rerank_score if reranked_pool else 'N/A'})"
+                )
+                return result
+
+            except Exception as e:
+                from src.observability.errors import record_error
+                from src.observability.tracer import get_trace_collector
+
+                col = get_trace_collector()
+                if col is not None:
+                    record_error(e, trace_id=col.trace_id, stage="reranking", collector=col)
+                logger.error(f"CrossEncoder reranking failed: {e}. Falling back to pre-rerank candidate ordering.")
+                return pool[:final_k]

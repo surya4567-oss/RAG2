@@ -93,9 +93,20 @@ class VanillaRAGAdapter:
                 
                 cfg = RetrievalConfig()
                 self._pipeline = AdvancedRetrievalPipeline(config=cfg)
+                # Pre-warm embedders and CrossEncoder reranker at startup to avoid first-query latency spike
+                try:
+                    ctrl = self._pipeline.controller
+                    if getattr(ctrl, "dense_retriever", None) is not None:
+                        ctrl.dense_retriever._get_embedder()._load_model()
+                    if getattr(ctrl, "keyword_retriever", None) is not None:
+                        ctrl.keyword_retriever._get_sparse_embedder()
+                    if getattr(ctrl, "reranker", None) is not None:
+                        ctrl.reranker._load_model()
+                except Exception as warm_exc:
+                    logger.debug(f"VanillaRAG pre-warm partial skip: {warm_exc}")
                 _GLOBAL_VANILLA_PIPELINE = self._pipeline
                 self._initialized = True
-                logger.info("VanillaRAG AdvancedRetrievalPipeline initialized and cached successfully.")
+                logger.info("VanillaRAG AdvancedRetrievalPipeline initialized, pre-warmed, and cached.")
                 return
             except Exception as exc:
                 logger.warning(f"Could not load live VanillaRAG pipeline: {exc}. Using file-based fallback.")
@@ -115,11 +126,20 @@ class VanillaRAGAdapter:
         if self._pipeline is not None and not self._use_fallback:
             try:
                 # Query Vanilla RAG router + adaptive controller directly (HybridRAGWorkflow handles final generation)
-                router_output = self._pipeline.router.route(query)
-                candidates, _, _ = self._pipeline.controller.execute_adaptive_retrieval(
-                    query=query,
-                    router_output=router_output,
-                )
+                from src.observability.tracer import get_current_trace_id, start_query_trace
+
+                def _run_vanilla_retrieval():
+                    router_output = self._pipeline.router.route(query)
+                    return self._pipeline.controller.execute_adaptive_retrieval(
+                        query=query,
+                        router_output=router_output,
+                    )
+
+                if get_current_trace_id() is None:
+                    with start_query_trace(query):
+                        candidates, _, _ = _run_vanilla_retrieval()
+                else:
+                    candidates, _, _ = _run_vanilla_retrieval()
                 for i, c in enumerate((candidates or [])[:limit]):
                     score = getattr(c, "rerank_score", None)
                     if score is None:

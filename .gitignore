@@ -52,3 +52,7 @@ Thumbs.db
 
 r??ag_storage/
 rag_storage/
+node_modules/
+dist/
+logs/
+*.jsonl.bak
